@@ -1202,7 +1202,7 @@ mod tests {
         use super::*;
         use tokio_rustls::TlsAcceptor;
 
-        use super::super::super::tests::{
+        use super::super::super::tls_tests::{
             install_test_crypto_provider, load_test_server_config, make_test_client_connector,
         };
 
