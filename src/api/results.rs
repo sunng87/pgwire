@@ -808,17 +808,22 @@ impl CopyResponse {
             let data_stream = data_stream.chain(stream::once(future::ready(Ok(
                 CopyEncoder::finish_copy_binary(),
             ))));
-            CopyResponse {
-                format,
-                columns,
-                data_stream: Box::pin(data_stream),
-            }
+            Self::raw(format, columns, data_stream)
         } else {
-            CopyResponse {
-                format,
-                columns,
-                data_stream: Box::pin(data_stream),
-            }
+            Self::raw(format, columns, data_stream)
+        }
+    }
+
+    /// Construct a COPY response with opaque payloads, e.g. replication data.
+    /// Unlike binary table COPY, these streams have no implicit trailer.
+    pub fn raw<S>(format: i8, columns: usize, data_stream: S) -> CopyResponse
+    where
+        S: Stream<Item = PgWireResult<CopyData>> + Send + 'static,
+    {
+        CopyResponse {
+            format,
+            columns,
+            data_stream: Box::pin(data_stream),
         }
     }
 

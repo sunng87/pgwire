@@ -105,7 +105,8 @@ pub trait SimpleQueryHandler: Send + Sync {
             } else {
                 self.do_query(client, &query_string).await
             }?;
-            for r in resp {
+            let mut responses = resp.into_iter().peekable();
+            while let Some(r) = responses.next() {
                 match r {
                     Response::EmptyQuery => {
                         client
@@ -140,6 +141,14 @@ pub trait SimpleQueryHandler: Send + Sync {
                         copy::send_copy_out_response(client, result).await?;
                     }
                     Response::CopyBoth(result) => {
+                        if responses.peek().is_some() {
+                            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                                SEVERITY_ERROR.to_owned(),
+                                "0A000".to_owned(),
+                                "COPY BOTH must be the final response".to_owned(),
+                            ))));
+                        }
+                        client.set_transaction_status(transaction_status);
                         copy::send_copy_both_response(client, result).await?;
                         client.set_state(PgWireConnectionState::CopyInProgress(false));
                     }

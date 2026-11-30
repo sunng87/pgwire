@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use futures::sink::{Sink, SinkExt};
 use futures::stream::StreamExt;
 use std::fmt::Debug;
+use std::sync::Mutex;
 
 use crate::error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR};
 use crate::messages::PgWireBackendMessage;
@@ -9,8 +10,10 @@ use crate::messages::copy::{
     CopyBothResponse, CopyData, CopyDone, CopyFail, CopyInResponse, CopyOutResponse,
 };
 
-use super::ClientInfo;
-use super::results::{CopyResponse, Tag};
+use super::results::{CopyResponse, SendableCopyDataStream, Tag};
+use super::{ClientInfo, ConnectionHandle};
+use futures::channel::oneshot;
+use std::sync::Arc;
 
 /// handler for copy messages
 #[async_trait]
@@ -22,7 +25,10 @@ pub trait CopyHandler: Send + Sync {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>;
 
-    /// Called when the client signals the copy-in operation is complete.
+    /// Called when the client closes its input half. During COPY BOTH this
+    /// can happen while the output stream is still active. A CommandComplete
+    /// sent here supplies the final tag, which the driver holds until both
+    /// directions have finished. If omitted, the driver counts output chunks.
     async fn on_copy_done<C>(&self, _client: &mut C, _done: CopyDone) -> PgWireResult<()>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -113,57 +119,38 @@ where
     Ok(())
 }
 
-/// Send a CopyBothResponse header and stream copy data to the client.
+/// Outgoing half of a COPY BOTH exchange, installed by the query handler
+/// and taken once by the socket driver.
+pub(crate) struct CopyBothOutput(pub Mutex<Option<CopyBothSession>>);
+
+pub(crate) struct CopyBothSession {
+    pub output: SendableCopyDataStream,
+    pub cancel: Option<oneshot::Receiver<()>>,
+}
+
+/// Start a COPY BOTH exchange. The Tokio socket driver polls the output
+/// concurrently with incoming COPY messages after this function returns.
 pub async fn send_copy_both_response<C>(client: &mut C, resp: CopyResponse) -> PgWireResult<()>
 where
-    C: Sink<PgWireBackendMessage> + Unpin,
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin,
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    let column_formats = resp.column_formats();
-    let CopyResponse {
-        format,
-        columns,
-        mut data_stream,
-    } = resp;
-    let copy_resp = CopyBothResponse::new(format, columns as i16, column_formats);
+    let cancel = match client.session_extensions().get::<Arc<ConnectionHandle>>() {
+        Some(handle) => Some(handle.start_query().await),
+        None => None,
+    };
+    let header = CopyBothResponse::new(resp.format, resp.columns as i16, resp.column_formats());
+    let session = CopyBothSession {
+        output: resp.data_stream,
+        cancel,
+    };
     client
-        .send(PgWireBackendMessage::CopyBothResponse(copy_resp))
+        .send(PgWireBackendMessage::CopyBothResponse(header))
         .await?;
-
-    let mut rows = 0;
-
-    while let Some(copy_data) = data_stream.next().await {
-        match copy_data {
-            Ok(data) => {
-                if !data.data.is_empty() {
-                    // do not count trailer
-                    if data.data.as_ref() != [0xFF, 0xFF] {
-                        rows += 1;
-                    }
-                    client.feed(PgWireBackendMessage::CopyData(data)).await?;
-                }
-            }
-            Err(e) => {
-                let copy_fail = CopyFail::new(format!("{}", e));
-                client
-                    .send(PgWireBackendMessage::CopyFail(copy_fail))
-                    .await?;
-                return Err(e);
-            }
-        }
-    }
-
-    let copy_done = CopyDone::new();
     client
-        .send(PgWireBackendMessage::CopyDone(copy_done))
-        .await?;
-
-    let tag = Tag::new("COPY").with_rows(rows);
-    client
-        .send(PgWireBackendMessage::CommandComplete(tag.into()))
-        .await?;
-
+        .session_extensions()
+        .insert(CopyBothOutput(Mutex::new(Some(session))));
     Ok(())
 }
 
