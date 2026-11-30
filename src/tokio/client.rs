@@ -383,22 +383,18 @@ async fn connect_tls(
     tls_connector: TlsConnector,
 ) -> PgWireClientResult<ClientSocket> {
     use crate::api::client::config::SslNegotiation;
-    // alpn check for direct connect
-    if config.ssl_negotiation == SslNegotiation::Direct {
-        let config = tls_connector.config();
-
-        // make sure postgresql is the only alpn protocol from client
-        if !config.alpn_protocols.len() == 1
-            || config.alpn_protocols[0] == super::POSTGRESQL_ALPN_NAME
-        {
-            return Err(PgWireClientError::AlpnRequired);
-        }
+    let direct = config.ssl_negotiation == SslNegotiation::Direct;
+    if direct && tls_connector.config().alpn_protocols.as_slice() != [super::POSTGRESQL_ALPN_NAME] {
+        return Err(PgWireClientError::AlpnRequired);
     }
 
     let hostname = config.host[0].get_hostname().unwrap_or("".to_owned());
     let server_name =
         ServerName::try_from(hostname).map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?;
     let tls_stream = tls_connector.connect(server_name, socket).await?;
+    if direct && tls_stream.get_ref().1.alpn_protocol() != Some(super::POSTGRESQL_ALPN_NAME) {
+        return Err(PgWireClientError::AlpnRequired);
+    }
     Ok(ClientSocket::Secure(Box::new(tls_stream)))
 }
 
@@ -502,6 +498,7 @@ async fn connect_socket(
 enum PgSocketAddr {
     Ip(SocketAddr),
     Host((String, u16)),
+    #[cfg(unix)]
     Unix(PathBuf),
 }
 
@@ -515,6 +512,7 @@ fn get_addr(config: &Config) -> Result<PgSocketAddr, PgWireClientError> {
     if let Some(host) = config.get_hosts().first() {
         return Ok(match host {
             Host::Tcp(host) => PgSocketAddr::Host((host.clone(), port)),
+            #[cfg(unix)]
             Host::Unix(path) => PgSocketAddr::Unix(path.join(format!(".s.PGSQL.{}", port))),
         });
     }

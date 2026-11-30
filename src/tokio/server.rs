@@ -802,6 +802,61 @@ mod tests {
         Ok(TlsConnector::from(Arc::new(cfg)))
     }
 
+    #[cfg(feature = "client-api")]
+    #[tokio::test]
+    async fn direct_client_tls_requires_only_postgresql_alpn() {
+        use crate::api::client::config::{Config, SslMode, SslNegotiation};
+        use crate::error::PgWireClientError;
+        use crate::tokio::client::{ClientSocket, ssl_handshake};
+
+        #[cfg(feature = "_aws-lc-rs")]
+        let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
+        #[cfg(feature = "_ring")]
+        let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = Config::new();
+        config
+            .host("localhost")
+            .ssl_mode(SslMode::Require)
+            .ssl_negotiation(SslNegotiation::Direct);
+        let pg = b"postgresql".to_vec();
+        let other = b"h2".to_vec();
+        for (offered, server_offers_pg, accepted) in [
+            (vec![pg.clone()], true, true),
+            (vec![], true, false),
+            (vec![other.clone()], true, false),
+            (vec![pg.clone(), other.clone()], true, false),
+            (vec![other, pg.clone()], true, false),
+            (vec![pg.clone()], false, false),
+        ] {
+            let template = make_test_client_connector().unwrap();
+            let mut tls_config = template.config().as_ref().clone();
+            tls_config.alpn_protocols = offered;
+            let connector = TlsConnector::from(Arc::new(tls_config));
+            let mut server_config = load_test_server_config().unwrap();
+            if !server_offers_pg {
+                server_config.alpn_protocols.clear();
+            }
+            let server = TlsAcceptor::from(Arc::new(server_config));
+            let (client_tcp, server_tcp) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (client, peer) = tokio::join!(
+                ssl_handshake(client_tcp.unwrap(), &config, Some(connector)),
+                server.accept(server_tcp.unwrap().0)
+            );
+            if accepted {
+                assert!(matches!(client, Ok(ClientSocket::Secure(_))));
+                assert_eq!(
+                    peer.unwrap().get_ref().1.alpn_protocol(),
+                    Some(pg.as_slice())
+                );
+            } else {
+                assert!(matches!(client, Err(PgWireClientError::AlpnRequired)));
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore]
     async fn server_name_metadata_is_set_from_tls_sni() {
