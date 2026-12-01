@@ -388,7 +388,12 @@ async fn connect_tls(
         return Err(PgWireClientError::AlpnRequired);
     }
 
-    let hostname = config.host[0].get_hostname().unwrap_or("".to_owned());
+    let hostname = config
+        .get_hosts()
+        .first()
+        .and_then(Host::get_hostname)
+        .or_else(|| config.get_hostaddrs().first().map(ToString::to_string))
+        .ok_or_else(|| PgWireClientError::InvalidConfig("host".to_owned()))?;
     let server_name =
         ServerName::try_from(hostname).map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?;
     let tls_stream = tls_connector.connect(server_name, socket).await?;

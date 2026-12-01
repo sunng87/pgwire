@@ -815,21 +815,26 @@ mod tests {
         let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut config = Config::new();
-        config
-            .host("localhost")
-            .ssl_mode(SslMode::Require)
-            .ssl_negotiation(SslNegotiation::Direct);
         let pg = b"postgresql".to_vec();
         let other = b"h2".to_vec();
-        for (offered, server_offers_pg, accepted) in [
-            (vec![pg.clone()], true, true),
-            (vec![], true, false),
-            (vec![other.clone()], true, false),
-            (vec![pg.clone(), other.clone()], true, false),
-            (vec![other, pg.clone()], true, false),
-            (vec![pg.clone()], false, false),
+        let hostname = Some("localhost");
+        for (offered, server_offers_pg, host, accepted) in [
+            (vec![pg.clone()], true, hostname, true),
+            (vec![pg.clone()], true, None, true),
+            (vec![], true, hostname, false),
+            (vec![other.clone()], true, hostname, false),
+            (vec![pg.clone(), other.clone()], true, hostname, false),
+            (vec![other, pg.clone()], true, hostname, false),
+            (vec![pg.clone()], false, hostname, false),
         ] {
+            let mut config = Config::new();
+            config
+                .ssl_mode(SslMode::Require)
+                .ssl_negotiation(SslNegotiation::Direct);
+            match host {
+                Some(name) => config.host(name),
+                None => config.hostaddr(addr.ip()),
+            };
             let template = make_test_client_connector().unwrap();
             let mut tls_config = template.config().as_ref().clone();
             tls_config.alpn_protocols = offered;
@@ -847,10 +852,9 @@ mod tests {
             );
             if accepted {
                 assert!(matches!(client, Ok(ClientSocket::Secure(_))));
-                assert_eq!(
-                    peer.unwrap().get_ref().1.alpn_protocol(),
-                    Some(pg.as_slice())
-                );
+                let peer = peer.unwrap();
+                assert_eq!(peer.get_ref().1.alpn_protocol(), Some(pg.as_slice()));
+                assert_eq!(peer.get_ref().1.server_name(), host);
             } else {
                 assert!(matches!(client, Err(PgWireClientError::AlpnRequired)));
             }
