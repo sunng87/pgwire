@@ -80,7 +80,7 @@ where
     client
         .send(PgWireBackendMessage::CopyOutResponse(header))
         .await?;
-    send_copy_stream(client, resp.data_stream).await
+    send_copy_stream(client, resp.data_stream, resp.raw).await
 }
 
 /// Send the COPY BOTH header, stream the supplied rows and finish the outbound
@@ -95,12 +95,13 @@ where
     client
         .send(PgWireBackendMessage::CopyBothResponse(header))
         .await?;
-    send_copy_stream(client, resp.data_stream).await
+    send_copy_stream(client, resp.data_stream, resp.raw).await
 }
 
 async fn send_copy_stream<C>(
     client: &mut C,
     mut data_stream: SendableCopyDataStream,
+    raw: bool,
 ) -> PgWireResult<()>
 where
     C: Sink<PgWireBackendMessage> + Unpin,
@@ -112,11 +113,8 @@ where
     while let Some(copy_data) = data_stream.next().await {
         match copy_data {
             Ok(data) => {
-                if !data.data.is_empty() {
-                    // do not count trailer
-                    if data.data.as_ref() != [0xFF, 0xFF] {
-                        rows += 1;
-                    }
+                if raw || !data.data.is_empty() {
+                    rows += usize::from(raw || data.data.as_ref() != [0xff, 0xff]);
                     client.feed(PgWireBackendMessage::CopyData(data)).await?;
                 }
             }
@@ -152,12 +150,14 @@ pub(crate) struct CopyBothOutput {
 
 /// Enable full-duplex query dispatch for a transport that calls
 /// `tokio::server::drive_copy_both` after each dispatched message.
-/// Configure this before dispatch. The timeout bounds waiting for space in
-/// a full inbound callback queue. The standard Tokio driver uses 60 seconds.
+/// Configure this before dispatch. The timeout bounds waiting on a full
+/// inbound callback queue or a full post-CopyDone pipeline while output
+/// finishes. The standard Tokio driver uses 60 seconds.
 /// One additional frame may be read while waiting, allowing a following
 /// CopyFail, Terminate, or EOF to interrupt a blocked callback. A control
-/// behind additional data is observed after the handler makes space. If the
-/// wait expires, the exchange fails with SQLSTATE 57014 and recovers at Sync.
+/// behind further data is observed once the pending messages can be
+/// processed. If the wait expires, COPY BOTH fails with SQLSTATE 57014
+/// and recovers at Sync.
 /// A separate CancelRequest remains available throughout the exchange.
 pub fn enable_copy_both(client: &impl ClientInfo, input_stall_timeout: Duration) {
     client.session_extensions().insert(CopyBothOutput {
@@ -227,5 +227,33 @@ impl CopyHandler for super::NoopHandler {
             "0A000".to_string(),
             "This feature is not implemented.".to_string(),
         ))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures::{channel::mpsc, stream};
+    use std::io;
+
+    #[tokio::test]
+    async fn standalone_copy_preserves_raw_frames() {
+        let (tx, rx) = mpsc::unbounded();
+        let mut sink = tx.sink_map_err(io::Error::other);
+        let chunks = stream::iter(
+            [Bytes::new(), Bytes::from_static(&[0xff, 0xff])]
+                .map(|payload| Ok(CopyData::new(payload))),
+        );
+        send_copy_both_response(&mut sink, CopyResponse::raw(1, 0, chunks))
+            .await
+            .unwrap();
+        drop(sink);
+        let messages: Vec<_> = rx.collect().await;
+        assert!(matches!(&messages[..], [
+                PgWireBackendMessage::CopyBothResponse(_), PgWireBackendMessage::CopyData(empty),
+                PgWireBackendMessage::CopyData(data), PgWireBackendMessage::CopyDone(_),
+                PgWireBackendMessage::CommandComplete(tag)
+            ] if empty.data.is_empty() && data.data.as_ref() == [0xff, 0xff] && tag.tag == "COPY 2"));
     }
 }

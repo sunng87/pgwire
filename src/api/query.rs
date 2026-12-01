@@ -144,6 +144,7 @@ pub trait SimpleQueryHandler: Send + Sync {
                         if let Some(driver) =
                             client.session_extensions().get::<copy::CopyBothOutput>()
                         {
+                            client.set_transaction_status(transaction_status);
                             if responses.peek().is_some() {
                                 return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                                     SEVERITY_ERROR.to_owned(),
@@ -151,7 +152,6 @@ pub trait SimpleQueryHandler: Send + Sync {
                                     "COPY BOTH must be the final response".to_owned(),
                                 ))));
                             }
-                            client.set_transaction_status(transaction_status);
                             copy::start_copy_both(client, result, &driver).await?;
                         } else {
                             copy::send_copy_both_response(client, result).await?;
@@ -1050,10 +1050,10 @@ mod extended_empty_query_tests {
     }
 
     #[tokio::test]
-    async fn custom_transport_keeps_legacy_copy_both_query_dispatch() {
-        struct LegacyQuery;
+    async fn copy_both_query_dispatch_preserves_legacy_transport_and_transaction_status() {
+        struct BatchedQuery;
         #[async_trait]
-        impl SimpleQueryHandler for LegacyQuery {
+        impl SimpleQueryHandler for BatchedQuery {
             async fn do_query<C>(&self, _client: &mut C, _: &str) -> PgWireResult<Vec<Response>>
             where
                 C: ClientInfo
@@ -1068,20 +1068,33 @@ mod extended_empty_query_tests {
             {
                 let empty = crate::api::results::CopyResponse::new(0, 0, futures::stream::empty());
                 Ok(vec![
+                    Response::TransactionStart(Tag::new("BEGIN")),
                     Response::CopyBoth(empty),
                     Response::Execution(Tag::new("OK")),
                 ])
             }
         }
         let mut client = TestClient::new();
-        LegacyQuery
-            .on_query(&mut client, Query::new("COPY".to_owned()))
+        let query = "BEGIN; COPY; SELECT 1";
+        BatchedQuery
+            .on_query(&mut client, Query::new(query.to_owned()))
             .await
             .unwrap();
         assert!(matches!(&client.sent.lock().unwrap()[..], [
-            PgWireBackendMessage::CopyBothResponse(_), PgWireBackendMessage::CopyDone(_),
-            PgWireBackendMessage::CommandComplete(copy), PgWireBackendMessage::CommandComplete(next)
-        ] if copy.tag == "COPY 0" && next.tag == "OK"));
+                PgWireBackendMessage::CommandComplete(begin),
+                PgWireBackendMessage::CopyBothResponse(_), PgWireBackendMessage::CopyDone(_),
+                PgWireBackendMessage::CommandComplete(copy), PgWireBackendMessage::CommandComplete(next)
+            ] if begin.tag == "BEGIN" && copy.tag == "COPY 0" && next.tag == "OK"));
+
+        let mut client = TestClient::new();
+        copy::enable_copy_both(&client, std::time::Duration::from_secs(60));
+        let error = BatchedQuery
+            .on_query(&mut client, Query::new(query.to_owned()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PgWireError::UserError(info) if info.code == "0A000"));
+        assert_eq!(client.transaction_status(), TransactionStatus::Transaction);
+        assert_eq!(client.sent(), ["CommandComplete"]);
     }
 
     /// A parser that fails on syntactically empty queries (they must never
