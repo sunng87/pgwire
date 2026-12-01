@@ -16,6 +16,5 @@ tokio-rustls = { version = "0.26.2", default-features = false, features = [
   "logging",
   "tls12",
 ] }
-rustls-pemfile = "2.0"
-rustls-pki-types = "1.0"
+rustls-pki-types = { version = "1.10", features = ["std"] }
 rust_decimal = { version = "1.35", features = ["db-postgres"] }

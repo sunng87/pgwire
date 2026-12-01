@@ -128,11 +128,9 @@ tokio = { version = "1.19", features = [
   "macros",
   "time",
 ] }
-rustls-pki-types = { version = "1.10" }
+## PEM loading for examples/tests via rustls_pki_types::pem::PemObject (replaces rustls-pemfile)
+rustls-pki-types = { version = "1.10", features = ["std"] }
 rusqlite = { version = "0.43.0", features = ["column_decltype"] }
-
-## for loading custom cert files
-rustls-pemfile = "2.0"
 ## webpki-roots has mozilla's set of roots
 ## rustls-native-certs loads roots from current system
 gluesql = { version = "0.21", default-features = false, features = [
