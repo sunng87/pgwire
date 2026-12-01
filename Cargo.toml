@@ -149,9 +149,10 @@ reqwest = { version = "0.13", features = ["json"] }
 [patch.crates-io]
 pgwire = { path = "." }
 
-# Temporary until postgres-types releases with-jiff-1 (rust-postgres PR #1405).
-# Patch the shared dependency so rust_decimal and pgwire use the same SQL traits.
-postgres-types = { git = "https://github.com/rust-postgres/rust-postgres.git", rev = "7fbb21a61df820dc4f8d317b8d794f1982436ef5" }
+# Temporary until postgres-types releases with-jiff-1 (merged into rust-postgres
+# master; not yet on crates.io as of 0.2.14). Patch the shared dependency so
+# rust_decimal and pgwire use the same SQL traits.
+postgres-types = { git = "https://github.com/rust-postgres/rust-postgres.git", rev = "20d341c754301a8fb029b419228b649c02105954" }
 
 [workspace]
 members = [
