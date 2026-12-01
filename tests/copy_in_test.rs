@@ -501,6 +501,7 @@ struct DuplexEcho {
     pending: Mutex<Option<mpsc::Receiver<PgWireResult<CopyData>>>>,
     received: AtomicUsize,
     hold_output_open: AtomicBool,
+    use_default_tag: AtomicBool,
     release_callback: Notify,
     cancel: Arc<pgwire::api::ConnectionHandle>,
 }
@@ -510,14 +511,18 @@ impl DuplexEcho {
         if query == "BEGIN" {
             return Response::TransactionStart(Tag::new("BEGIN"));
         }
-        if query != "COPY BOTH" {
+        if query != "COPY BOTH" && query != "COPY TABLE" {
             return Response::Execution(Tag::new("OK"));
         }
         let receiver = self.pending.lock().unwrap().take().unwrap();
         let echo = stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|chunk| (chunk, receiver))
         });
-        Response::CopyBoth(CopyResponse::raw(1, 0, echo))
+        if query == "COPY TABLE" {
+            Response::CopyBoth(CopyResponse::new(1, 1, echo))
+        } else {
+            Response::CopyBoth(CopyResponse::raw(1, 0, echo))
+        }
     }
 }
 
@@ -604,6 +609,9 @@ impl CopyHandler for DuplexEcho {
                 .await
                 .unwrap();
         }
+        if self.use_default_tag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let tag = Tag::new("COPY").with_rows(self.received.load(Ordering::Relaxed));
         client
             .send(PgWireBackendMessage::CommandComplete(tag.into()))
@@ -633,6 +641,7 @@ async fn duplex_session() -> (RawClient, Arc<DuplexEcho>, tokio::task::JoinHandl
         pending: Mutex::new(Some(pending)),
         received: AtomicUsize::new(0),
         hold_output_open: AtomicBool::new(false),
+        use_default_tag: AtomicBool::new(false),
         release_callback: Notify::new(),
         cancel: Arc::default(),
     });
@@ -806,4 +815,57 @@ async fn copy_both_disconnect_after_pipelined_sync_drops_producer() {
         .unwrap()
         .unwrap();
     assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+}
+
+#[tokio::test]
+async fn standalone_copy_both_streams_to_a_plain_sink() {
+    use futures::StreamExt;
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut sink = tx.sink_map_err(std::io::Error::other);
+    let chunks = stream::iter(
+        [&b""[..], &b"payload"[..]].map(|data| Ok(CopyData::new(bytes::Bytes::from_static(data)))),
+    );
+    pgwire::api::copy::send_copy_both_response(&mut sink, CopyResponse::new(1, 1, chunks))
+        .await
+        .unwrap();
+    drop(sink);
+    let frames: Vec<_> = rx.collect().await;
+    assert!(matches!(&frames[..], [
+        BackendMessage::CopyBothResponse(_), BackendMessage::CopyData(row),
+        BackendMessage::CopyData(trailer), BackendMessage::CopyDone(_),
+        BackendMessage::CommandComplete(tag)
+    ] if row.data.as_ref() == b"payload" && trailer.data.as_ref() == [0xff, 0xff] && tag.tag == "COPY 1"));
+}
+
+#[tokio::test]
+async fn duplex_fallback_tag_counts_table_rows_or_raw_frames() {
+    for raw in [false, true] {
+        let (mut client, echo, server) = duplex_session().await;
+        echo.use_default_tag.store(true, Ordering::Relaxed);
+        client
+            .query(if raw { "COPY BOTH" } else { "COPY TABLE" })
+            .await;
+        assert_eq!(client.next_message().await.0, b'W');
+        client.copy_data(b"").await;
+        client.copy_data(b"payload").await;
+        if raw {
+            assert_eq!(client.next_message().await, (b'd', vec![]));
+        }
+        assert_eq!(client.next_message().await, (b'd', b"payload".to_vec()));
+        if raw {
+            client.copy_data(&[0xff, 0xff]).await;
+            assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+        }
+        client.copy_done().await;
+        assert_eq!(client.next_message().await, (b'd', b"tail".to_vec()));
+        if !raw {
+            assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+        }
+        assert_eq!(client.next_message().await, (b'c', vec![]));
+        let tag = if raw { b"COPY 4\0" } else { b"COPY 2\0" };
+        assert_eq!(client.next_message().await, (b'C', tag.to_vec()));
+        client.expect_ready_for_query().await;
+        drop(client);
+        server.await.unwrap();
+    }
 }

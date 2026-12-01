@@ -141,15 +141,21 @@ pub trait SimpleQueryHandler: Send + Sync {
                         copy::send_copy_out_response(client, result).await?;
                     }
                     Response::CopyBoth(result) => {
-                        if responses.peek().is_some() {
-                            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                                SEVERITY_ERROR.to_owned(),
-                                "0A000".to_owned(),
-                                "COPY BOTH must be the final response".to_owned(),
-                            ))));
+                        if let Some(driver) =
+                            client.session_extensions().get::<copy::CopyBothOutput>()
+                        {
+                            if responses.peek().is_some() {
+                                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                                    SEVERITY_ERROR.to_owned(),
+                                    "0A000".to_owned(),
+                                    "COPY BOTH must be the final response".to_owned(),
+                                ))));
+                            }
+                            client.set_transaction_status(transaction_status);
+                            copy::start_copy_both(client, result, &driver).await?;
+                        } else {
+                            copy::send_copy_both_response(client, result).await?;
                         }
-                        client.set_transaction_status(transaction_status);
-                        copy::send_copy_both_response(client, result).await?;
                         client.set_state(PgWireConnectionState::CopyInProgress(false));
                     }
                 }
@@ -378,7 +384,12 @@ pub trait ExtendedQueryHandler: Send + Sync {
                 }
                 Response::CopyBoth(result) => {
                     client.set_state(PgWireConnectionState::CopyInProgress(true));
-                    copy::send_copy_both_response(client, result).await?;
+                    if let Some(driver) = client.session_extensions().get::<copy::CopyBothOutput>()
+                    {
+                        copy::start_copy_both(client, result, &driver).await?;
+                    } else {
+                        copy::send_copy_both_response(client, result).await?;
+                    }
                     false
                 }
             }
@@ -1036,6 +1047,41 @@ mod extended_empty_query_tests {
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn custom_transport_keeps_legacy_copy_both_query_dispatch() {
+        struct LegacyQuery;
+        #[async_trait]
+        impl SimpleQueryHandler for LegacyQuery {
+            async fn do_query<C>(&self, _client: &mut C, _: &str) -> PgWireResult<Vec<Response>>
+            where
+                C: ClientInfo
+                    + ClientPortalStore
+                    + Sink<PgWireBackendMessage>
+                    + Unpin
+                    + Send
+                    + Sync,
+                C::PortalStore: PortalStore,
+                C::Error: Debug,
+                PgWireError: From<C::Error>,
+            {
+                let empty = crate::api::results::CopyResponse::new(0, 0, futures::stream::empty());
+                Ok(vec![
+                    Response::CopyBoth(empty),
+                    Response::Execution(Tag::new("OK")),
+                ])
+            }
+        }
+        let mut client = TestClient::new();
+        LegacyQuery
+            .on_query(&mut client, Query::new("COPY".to_owned()))
+            .await
+            .unwrap();
+        assert!(matches!(&client.sent.lock().unwrap()[..], [
+            PgWireBackendMessage::CopyBothResponse(_), PgWireBackendMessage::CopyDone(_),
+            PgWireBackendMessage::CommandComplete(copy), PgWireBackendMessage::CommandComplete(next)
+        ] if copy.tag == "COPY 0" && next.tag == "OK"));
     }
 
     /// A parser that fails on syntactically empty queries (they must never

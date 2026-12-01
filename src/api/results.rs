@@ -787,6 +787,7 @@ pub struct CopyResponse {
     pub format: i8,
     pub columns: usize,
     pub data_stream: SendableCopyDataStream,
+    pub(crate) raw: bool,
 }
 
 impl std::fmt::Debug for CopyResponse {
@@ -804,13 +805,18 @@ impl CopyResponse {
     where
         S: Stream<Item = PgWireResult<CopyData>> + Send + 'static,
     {
-        if format == 1 {
-            let data_stream = data_stream.chain(stream::once(future::ready(Ok(
+        let data_stream: SendableCopyDataStream = if format == 1 {
+            Box::pin(data_stream.chain(stream::once(future::ready(Ok(
                 CopyEncoder::finish_copy_binary(),
-            ))));
-            Self::raw(format, columns, data_stream)
+            )))))
         } else {
-            Self::raw(format, columns, data_stream)
+            Box::pin(data_stream)
+        };
+        Self {
+            format,
+            columns,
+            data_stream,
+            raw: false,
         }
     }
 
@@ -824,6 +830,7 @@ impl CopyResponse {
             format,
             columns,
             data_stream: Box::pin(data_stream),
+            raw: true,
         }
     }
 

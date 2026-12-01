@@ -595,6 +595,7 @@ macro_rules! process_socket_messages {
         let error_handler = $handlers.error_handler();
 
         let socket = &mut $socket;
+        crate::api::copy::enable_copy_both(socket, Duration::from_secs(60));
         let mut next_messages = std::collections::VecDeque::new();
         loop {
             let msg = if let Some(buffered) = next_messages.pop_front() {
