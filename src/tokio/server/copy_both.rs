@@ -17,6 +17,9 @@ use std::net::SocketAddr;
 /// Custom socket loops call `api::copy::enable_copy_both` before dispatch,
 /// call this after `process_message`, dispatch queued
 /// messages before reading the socket again, and recover errors at Sync.
+/// Once a command is buffered behind frontend CopyDone, the driver watches
+/// for disconnect or Terminate. One further pipelined frame fills the
+/// lookahead and bounds the wait for COPY completion at the configured timeout.
 /// If canceled mid-exchange, drop the connection.
 pub async fn drive_copy_both<T, S, C>(
     socket: &mut Framed<T, PgWireMessageServerCodec<S>>,
@@ -73,8 +76,12 @@ where
     };
     let mut aborted = None;
     let mut lookahead = None;
+    let mut buffered_input = std::mem::take(next_messages);
     let result = {
-        let (mut writer, mut reader) = (&mut *socket).split();
+        let (mut writer, reader) = (&mut *socket).split();
+        // An earlier exchange may have read a frame belonging to this one.
+        let queued = futures::stream::poll_fn(|_| Poll::Ready(buffered_input.pop_front().map(Ok)));
+        let mut reader = queued.chain(reader);
         let (incoming, mut events) = mpsc::channel(1);
         let read = read_input(
             &mut reader,
@@ -142,6 +149,7 @@ where
     if let Some(message) = lookahead {
         next_messages.push_back(message);
     }
+    next_messages.append(&mut buffered_input);
     socket.codec_mut().client_info = client.info;
     drop(output);
     if let Some(fail) = aborted {
@@ -201,7 +209,18 @@ where
             if terminal_sync {
                 continue;
             }
-            return future::pending().await;
+            // Preserve command order if output completes first. Buffered
+            // commands do not prevent us from noticing a trailing close.
+            match reader.next().await.transpose()? {
+                None | Some(PgWireFrontendMessage::Terminate(_)) => return Ok(None),
+                Some(frame) => *lookahead = Some(frame),
+            }
+            // A second ordinary frame fills the post-CopyDone lookahead.
+            // Race the configured limit against completion in the driver.
+            tokio::time::sleep(stall_timeout).await;
+            return Err(stall_error(
+                "COPY BOTH canceled while pipelined commands waited for output",
+            ));
         }
         if let PgWireFrontendMessage::CopyFail(fail) = message {
             return Ok(Some(fail));
@@ -233,16 +252,18 @@ where
             }
         };
         delivered
-            .map_err(|_| {
-                PgWireError::UserError(Box::new(ErrorInfo::new(
-                    SEVERITY_ERROR.to_owned(),
-                    "57014".to_owned(),
-                    "COPY BOTH canceled while waiting for the input handler".to_owned(),
-                )))
-            })?
+            .map_err(|_| stall_error("COPY BOTH canceled while waiting for the input handler"))?
             .map_err(channel_closed)?;
     }
     Ok(None)
+}
+
+fn stall_error(message: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        SEVERITY_ERROR.to_owned(),
+        "57014".to_owned(),
+        message.to_owned(),
+    )))
 }
 
 fn protocol_error(message: &str) -> PgWireError {
@@ -460,6 +481,45 @@ mod tests {
         };
         let (result, ()) = tokio::join!(read, resume);
         assert!(result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn bounded_post_copy_pipeline_preserves_command_order() {
+        use crate::messages::extendedquery::Sync;
+        use crate::messages::simplequery::Query;
+        let query = |sql: &str| PgWireFrontendMessage::Query(Query::new(sql.to_owned()));
+        let frames = [
+            PgWireFrontendMessage::CopyDone(CopyDone::new()),
+            PgWireFrontendMessage::Sync(Sync::new()),
+            query("first"),
+            query("second"),
+        ];
+        let mut reader = stream::iter(frames.map(Ok)).chain(stream::pending());
+        let (incoming, _handler) = mpsc::channel(1);
+        let mut queued = VecDeque::new();
+        let mut lookahead = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_input(
+                &mut reader,
+                incoming,
+                &mut queued,
+                &mut lookahead,
+                Duration::from_millis(5),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(PgWireError::UserError(info)) if info.code == "57014"));
+        assert!(matches!(
+            queued.pop_front(),
+            Some(PgWireFrontendMessage::Sync(_))
+        ));
+        assert!(
+            matches!(queued.pop_front(), Some(PgWireFrontendMessage::Query(q)) if q.query == "first")
+        );
+        assert!(queued.is_empty());
+        assert!(matches!(lookahead, Some(PgWireFrontendMessage::Query(q)) if q.query == "second"));
     }
 
     #[tokio::test]

@@ -507,6 +507,19 @@ struct DuplexEcho {
 }
 
 impl DuplexEcho {
+    fn new() -> Self {
+        let (outgoing, pending) = mpsc::channel(1);
+        Self {
+            outgoing: Mutex::new(Some(outgoing)),
+            pending: Mutex::new(Some(pending)),
+            received: AtomicUsize::new(0),
+            hold_output_open: AtomicBool::new(false),
+            use_default_tag: AtomicBool::new(false),
+            release_callback: Notify::new(),
+            cancel: Arc::default(),
+        }
+    }
+
     fn response(&self, query: &str) -> Response {
         if query == "BEGIN" {
             return Response::TransactionStart(Tag::new("BEGIN"));
@@ -635,16 +648,7 @@ impl PgWireServerHandlers for DuplexHandlers {
 }
 
 async fn duplex_session() -> (RawClient, Arc<DuplexEcho>, tokio::task::JoinHandle<()>) {
-    let (outgoing, pending) = mpsc::channel(1);
-    let echo = Arc::new(DuplexEcho {
-        outgoing: Mutex::new(Some(outgoing)),
-        pending: Mutex::new(Some(pending)),
-        received: AtomicUsize::new(0),
-        hold_output_open: AtomicBool::new(false),
-        use_default_tag: AtomicBool::new(false),
-        release_callback: Notify::new(),
-        cancel: Arc::default(),
-    });
+    let echo = Arc::new(DuplexEcho::new());
     let handlers = DuplexHandlers(echo.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -815,6 +819,70 @@ async fn copy_both_disconnect_after_pipelined_sync_drops_producer() {
         .unwrap()
         .unwrap();
     assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+}
+
+#[tokio::test]
+async fn copy_both_detects_disconnect_beyond_the_next_command() {
+    for terminate in [true, false] {
+        let (mut client, echo, server) = duplex_session().await;
+        echo.hold_output_open.store(true, Ordering::Relaxed);
+        client.parse("COPY BOTH").await;
+        client.bind().await;
+        client.execute().await;
+        assert_eq!(client.expect("WE").await.0, b'W');
+        client.copy_done().await;
+        client.sync().await;
+        client.query("SELECT 1").await;
+        if terminate {
+            client.send(b'X', &[]).await;
+        }
+        // Terminate must work even if the peer waits for the server to close.
+        let _keep_socket_open = terminate.then_some(client);
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+    }
+}
+
+#[tokio::test]
+async fn next_copy_both_consumes_previously_buffered_input_first() {
+    use pgwire::api::copy::enable_copy_both;
+    use pgwire::api::{DefaultClient, PgWireConnectionState};
+    use pgwire::messages::simplequery::Query;
+    use pgwire::tokio::server::{PgWireMessageServerCodec, drive_copy_both};
+    use tokio_util::codec::Framed;
+
+    let (transport, _peer) = tokio::io::duplex(4096);
+    let info = DefaultClient::<String>::new(([127, 0, 0, 1], 5432).into(), false);
+    let mut socket = Framed::new(transport, PgWireMessageServerCodec::new(info));
+    socket.set_state(PgWireConnectionState::ReadyForQuery);
+    enable_copy_both(&socket, Duration::from_secs(1));
+    let handler = DuplexEcho::new();
+    handler
+        .on_query(&mut socket, Query::new("COPY BOTH".to_owned()))
+        .await
+        .unwrap();
+    let mut queued = [
+        PgWireFrontendMessage::CopyData(CopyData::new(bytes::Bytes::from_static(b"cached"))),
+        PgWireFrontendMessage::CopyDone(CopyDone::new()),
+        PgWireFrontendMessage::Query(Query::new("later".to_owned())),
+    ]
+    .into();
+    let connected = timeout(
+        Duration::from_secs(1),
+        drive_copy_both(&mut socket, &handler, &mut queued),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(connected);
+    assert_eq!(handler.received.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(queued.pop_front(), Some(PgWireFrontendMessage::Query(q)) if q.query == "later")
+    );
+    assert!(queued.is_empty());
 }
 
 #[tokio::test]
