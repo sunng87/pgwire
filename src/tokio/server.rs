@@ -714,7 +714,7 @@ where
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{BufReader, Error as IOError};
+    use std::io::{Error as IOError, ErrorKind};
     use std::sync::Arc;
     use tokio::sync::oneshot;
     use tokio_rustls::TlsAcceptor;
@@ -723,15 +723,13 @@ mod tests {
     use tokio_rustls::rustls::crypto::CryptoProvider;
 
     fn load_test_server_config() -> Result<rustls::ServerConfig, IOError> {
-        use rustls_pemfile::{certs, pkcs8_private_keys};
-        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-        let certs = certs(&mut BufReader::new(File::open("examples/ssl/server.crt")?))
-            .collect::<Result<Vec<CertificateDer>, _>>()?;
-        let key = pkcs8_private_keys(&mut BufReader::new(File::open("examples/ssl/server.key")?))
-            .map(|key| key.map(PrivateKeyDer::from))
-            .collect::<Result<Vec<PrivateKeyDer>, _>>()?
-            .remove(0);
+        let certs = CertificateDer::pem_reader_iter(File::open("examples/ssl/server.crt")?)
+            .collect::<Result<Vec<CertificateDer>, _>>()
+            .map_err(|err| IOError::new(ErrorKind::InvalidData, err))?;
+        let key = PrivateKeyDer::from_pem_reader(File::open("examples/ssl/server.key")?)
+            .map_err(|err| IOError::new(ErrorKind::InvalidData, err))?;
 
         let mut cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
