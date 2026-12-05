@@ -1101,12 +1101,13 @@ fn xor(lhs: &[u8], rhs: &[u8]) -> Vec<u8> {
 /// certificate, as defined in [RFC 5929 §2]: hash the DER-encoded certificate
 /// with the hash function implied by its signature algorithm.
 ///
-/// - SHA-1 and SHA-256 signatures use SHA-256 (RFC 5929 requires SHA-256 in
-///   place of SHA-1)
+/// - SHA-1, SHA-224 and SHA-256 signatures use SHA-256 (RFC 5929 requires
+///   SHA-256 in place of SHA-1 and SHA-224)
 /// - SHA-384 signatures use SHA-384
 /// - SHA-512 signatures use SHA-512
-/// - any other signature algorithm is rejected with
-///   [`PgWireError::UnsupportedCertificateSignatureAlgorithm`]
+/// - every other signature algorithm (Ed25519, RSA-PSS, ...) uses SHA-256,
+///   which is what the RFC mandates for algorithms that do not imply one of
+///   the hashes above
 ///
 /// Only the first certificate of the PEM bundle is used.
 ///
@@ -1118,6 +1119,7 @@ fn compute_cert_signature(cert_pem: &[u8]) -> PgWireResult<Vec<u8>> {
     const SHA512_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
     const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
     const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+    const ECDSA_WITH_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
 
     let der = CertificateDer::pem_slice_iter(cert_pem)
         .next()
@@ -1129,8 +1131,8 @@ fn compute_cert_signature(cert_pem: &[u8]) -> PgWireResult<Vec<u8>> {
     let hash = match cert.signature_algorithm().oid {
         SHA1_WITH_RSA | SHA256_WITH_RSA | ECDSA_WITH_SHA256 => &digest::SHA256,
         SHA384_WITH_RSA | ECDSA_WITH_SHA384 => &digest::SHA384,
-        SHA512_WITH_RSA => &digest::SHA512,
-        _ => return Err(PgWireError::UnsupportedCertificateSignatureAlgorithm),
+        SHA512_WITH_RSA | ECDSA_WITH_SHA512 => &digest::SHA512,
+        _ => &digest::SHA256,
     };
     Ok(digest::digest(hash, der.as_ref()).as_ref().to_vec())
 }
@@ -1836,37 +1838,26 @@ mod tests {
                 include_bytes!("scram/testdata/rsa-sha512.crt").as_slice(),
                 "qiGzWmkCnvzpaGcGI8T5Ed5xODVjrfXgrIqZl3nGnYWJue/chQHBwXY+5CObxEQ20wWiWx8SGZ4O+027NtAdkw==",
             ),
+            (
+                "ecdsa-with-SHA512 -> SHA-512",
+                include_bytes!("scram/testdata/ecdsa-sha512.crt").as_slice(),
+                "X+1gSd4WlZ0Gv2Pvw1dfF3WIICulrUnBxOD4+hTZfEkN/DDCu3DcWZFX7DCqAYEICzpjCFkpgZe15/hpmhjgtQ==",
+            ),
+            // RFC 5929 §2: algorithms without one of the hashes above use SHA-256
+            (
+                "sha224WithRSAEncryption -> SHA-256",
+                include_bytes!("scram/testdata/rsa-sha224.crt").as_slice(),
+                "rHIXbd4EhbDfrHbWjjyjTpu1oxysk+kMWrLMbP4KWNw=",
+            ),
+            (
+                "ED25519 -> SHA-256",
+                include_bytes!("scram/testdata/ed25519.crt").as_slice(),
+                "lZgLUvvswixdFfj9EAkx1YBc4802AqGQ2K2H/IVzSvo=",
+            ),
         ];
         for (name, pem, expected) in cases {
             let got = compute_cert_signature(pem).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(&STANDARD.encode(got), expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn test_compute_cert_signature_rejects_unsupported_signature_algorithm() {
-        let cases: &[(&str, &[u8])] = &[
-            (
-                "sha224WithRSAEncryption",
-                include_bytes!("scram/testdata/rsa-sha224.crt").as_slice(),
-            ),
-            (
-                "ecdsa-with-SHA512",
-                include_bytes!("scram/testdata/ecdsa-sha512.crt").as_slice(),
-            ),
-            (
-                "ED25519",
-                include_bytes!("scram/testdata/ed25519.crt").as_slice(),
-            ),
-        ];
-        for (name, pem) in cases {
-            assert!(
-                matches!(
-                    compute_cert_signature(pem),
-                    Err(PgWireError::UnsupportedCertificateSignatureAlgorithm)
-                ),
-                "{name}"
-            );
         }
     }
 

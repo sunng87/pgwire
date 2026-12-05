@@ -21,6 +21,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   channel-binding data. The `server-api-aws-lc-rs` and `client-api-aws-lc-rs`
   backends no longer compile `ring`.
 
+### Fixed
+
+- Follow RFC 5929 §2 when computing `tls-server-end-point` channel-binding
+  data: certificates whose signature algorithm does not imply SHA-384 or
+  SHA-512 (Ed25519, SHA-224, RSA-PSS, ...) now use SHA-256 instead of being
+  rejected by `configure_certificate`. ECDSA-with-SHA-512 certificates are
+  also accepted now.
+
 ## [0.42.3] - 2026-11-13
 
 ### Fixed
