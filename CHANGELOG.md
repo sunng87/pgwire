@@ -16,6 +16,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Chrono type support is no longer enabled by default. Enable `pg-type-chrono`
   to keep using Chrono types with pgwire.
+- Replace the `x509-certificate` dependency, which unconditionally pulled in
+  `ring`, with RustCrypto's `x509-cert` for computing `tls-server-end-point`
+  channel-binding data. The `server-api-aws-lc-rs` and `client-api-aws-lc-rs`
+  backends no longer compile `ring`.
 
 ## [0.42.3] - 2026-11-13
 
