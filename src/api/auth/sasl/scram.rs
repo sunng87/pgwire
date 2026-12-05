@@ -8,8 +8,10 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use x509_certificate::SignatureAlgorithm;
-use x509_certificate::certificate::CapturedX509Certificate;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
+use x509_cert::Certificate;
+use x509_cert::der::Decode;
+use x509_cert::der::asn1::ObjectIdentifier;
 
 use super::SaslMechanismFactory;
 use crate::api::ClientInfo;
@@ -1121,35 +1123,44 @@ fn xor(lhs: &[u8], rhs: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Compute signature of server certificate for `tls-server-end-point` channel
-/// binding.
+/// Compute the `tls-server-end-point` channel-binding data for the server
+/// certificate, as defined in [RFC 5929 §2]: hash the DER-encoded certificate
+/// with the hash function implied by its signature algorithm.
 ///
-/// This behaviour is defined in
-/// [RFC5929](https://www.rfc-editor.org/rfc/rfc5929)
+/// - SHA-1, SHA-224 and SHA-256 signatures use SHA-256 (RFC 5929 requires
+///   SHA-256 in place of SHA-1 and SHA-224)
+/// - SHA-384 signatures use SHA-384
+/// - SHA-512 signatures use SHA-512
+/// - every other signature algorithm (Ed25519, RSA-PSS, ...) uses SHA-256,
+///   which is what the RFC mandates for algorithms that do not imply one of
+///   the hashes above
 ///
-/// 1. use sha-256 if the certificate's algorithm is md5 or sha-1
-/// 2. use the certificate's algorithm if it's neither md5 or sha-1
-/// 3. if the certificate has 0 or more than 1 signature algorithm, the
-///    behaviour is undefined at the time.
-fn compute_cert_signature(cert: &[u8]) -> PgWireResult<Vec<u8>> {
-    let certs = CapturedX509Certificate::from_pem_multiple(cert)
+/// Only the first certificate of the PEM bundle is used.
+///
+/// [RFC 5929 §2]: https://www.rfc-editor.org/rfc/rfc5929#section-2
+fn compute_cert_signature(cert_pem: &[u8]) -> PgWireResult<Vec<u8>> {
+    const SHA1_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.5");
+    const SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+    const SHA384_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+    const SHA512_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
+    const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+    const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+    const ECDSA_WITH_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
+
+    let der = CertificateDer::pem_slice_iter(cert_pem)
+        .next()
+        .ok_or_else(|| PgWireError::ApiError("no PEM certificate found".into()))?
         .map_err(|e| PgWireError::ApiError(Box::new(e)))?;
-    let x509 = &certs[0];
-    let raw = x509.constructed_data();
-    match x509.signature_algorithm() {
-        Some(SignatureAlgorithm::RsaSha1)
-        | Some(SignatureAlgorithm::RsaSha256)
-        | Some(SignatureAlgorithm::EcdsaSha256) => {
-            Ok(digest::digest(&digest::SHA256, raw).as_ref().to_vec())
-        }
-        Some(SignatureAlgorithm::RsaSha384) | Some(SignatureAlgorithm::EcdsaSha384) => {
-            Ok(digest::digest(&digest::SHA384, raw).as_ref().to_vec())
-        }
-        Some(SignatureAlgorithm::RsaSha512) => {
-            Ok(digest::digest(&digest::SHA512, raw).as_ref().to_vec())
-        }
-        _ => Err(PgWireError::UnsupportedCertificateSignatureAlgorithm),
-    }
+    let cert =
+        Certificate::from_der(der.as_ref()).map_err(|e| PgWireError::ApiError(Box::new(e)))?;
+
+    let hash = match cert.signature_algorithm().oid {
+        SHA1_WITH_RSA | SHA256_WITH_RSA | ECDSA_WITH_SHA256 => &digest::SHA256,
+        SHA384_WITH_RSA | ECDSA_WITH_SHA384 => &digest::SHA384,
+        SHA512_WITH_RSA | ECDSA_WITH_SHA512 => &digest::SHA512,
+        _ => &digest::SHA256,
+    };
+    Ok(digest::digest(hash, der.as_ref()).as_ref().to_vec())
 }
 
 #[cfg(test)]
@@ -1882,5 +1893,91 @@ mod tests {
             error.to_string().contains("Invalid client proof length"),
             "expected proof length error, got {error:?}"
         );
+    }
+
+    // --- tls-server-end-point channel binding (RFC 5929 §2) -------------------
+    //
+    // Known answers are `openssl x509 -in <cert> -outform DER | openssl dgst
+    // -<hash> -binary | base64`, i.e. HASH(DER) where the hash is the one RFC
+    // 5929 §2 selects from the certificate's signature algorithm. The fixtures
+    // under `scram/testdata/` are throwaway self-signed certificates (public
+    // halves only) created with
+    // `openssl req -x509 -newkey <rsa:2048|ec|ed25519> -nodes -<-sha*> -days 3650`.
+
+    #[test]
+    fn test_compute_cert_signature_known_answers() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            (
+                "sha1WithRSAEncryption -> SHA-256",
+                include_bytes!("scram/testdata/rsa-sha1.crt").as_slice(),
+                "I4s4/fPTZFZUEX4jVCe7N6SWcVA4YSOn3klsrZ7mFdI=",
+            ),
+            (
+                "sha256WithRSAEncryption -> SHA-256",
+                include_bytes!("scram/testdata/rsa-sha256.crt").as_slice(),
+                "DqhmQJ5dNHVqF8PoBqHLlQKtZ+xsJ5dXixcKdmvCLug=",
+            ),
+            (
+                "ecdsa-with-SHA256 -> SHA-256",
+                include_bytes!("scram/testdata/ecdsa-sha256.crt").as_slice(),
+                "Jq1Rzxpu+kxs98BfEtdSeD/C2fJ6c2hyU1Acn3TR27o=",
+            ),
+            (
+                "sha384WithRSAEncryption -> SHA-384",
+                include_bytes!("scram/testdata/rsa-sha384.crt").as_slice(),
+                "l9H6tWxQh30cHfQScvg4or8eYOgGB+4bpr/o7AisAGh/7IWIB6yz+HH2qz7ngcQe",
+            ),
+            (
+                "ecdsa-with-SHA384 -> SHA-384",
+                include_bytes!("scram/testdata/ecdsa-sha384.crt").as_slice(),
+                "3ZYjQKB1nNfunyzxGf1km9pavPr/CioUBI89zthFchIp3ZvlhHiOrK+QrUDlAgdX",
+            ),
+            (
+                "sha512WithRSAEncryption -> SHA-512",
+                include_bytes!("scram/testdata/rsa-sha512.crt").as_slice(),
+                "qiGzWmkCnvzpaGcGI8T5Ed5xODVjrfXgrIqZl3nGnYWJue/chQHBwXY+5CObxEQ20wWiWx8SGZ4O+027NtAdkw==",
+            ),
+            (
+                "ecdsa-with-SHA512 -> SHA-512",
+                include_bytes!("scram/testdata/ecdsa-sha512.crt").as_slice(),
+                "X+1gSd4WlZ0Gv2Pvw1dfF3WIICulrUnBxOD4+hTZfEkN/DDCu3DcWZFX7DCqAYEICzpjCFkpgZe15/hpmhjgtQ==",
+            ),
+            // RFC 5929 §2: algorithms without one of the hashes above use SHA-256
+            (
+                "sha224WithRSAEncryption -> SHA-256",
+                include_bytes!("scram/testdata/rsa-sha224.crt").as_slice(),
+                "rHIXbd4EhbDfrHbWjjyjTpu1oxysk+kMWrLMbP4KWNw=",
+            ),
+            (
+                "ED25519 -> SHA-256",
+                include_bytes!("scram/testdata/ed25519.crt").as_slice(),
+                "lZgLUvvswixdFfj9EAkx1YBc4802AqGQ2K2H/IVzSvo=",
+            ),
+        ];
+        for (name, pem, expected) in cases {
+            let got = compute_cert_signature(pem).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(&STANDARD.encode(got), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_compute_cert_signature_rejects_missing_or_malformed_pem() {
+        assert!(matches!(
+            compute_cert_signature(b""),
+            Err(PgWireError::ApiError(_))
+        ));
+        assert!(matches!(
+            compute_cert_signature(b"not a pem"),
+            Err(PgWireError::ApiError(_))
+        ));
+        // well-formed PEM, but the payload is not an X.509 certificate
+        let bogus = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(b"hello")
+        );
+        assert!(matches!(
+            compute_cert_signature(bogus.as_bytes()),
+            Err(PgWireError::ApiError(_))
+        ));
     }
 }
