@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Error as IOError, ErrorKind};
+use std::io::{Error as IOError, ErrorKind};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -7,8 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use futures::{stream, StreamExt};
 use rust_decimal::Decimal;
-use rustls_pemfile::{certs, pkcs8_private_keys};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -342,17 +341,12 @@ impl PgWireServerHandlers for DummyDatabaseFactory {
 }
 
 fn setup_tls() -> Result<TlsAcceptor, IOError> {
-    let cert = certs(&mut BufReader::new(File::open(
-        "../../examples/ssl/server.crt",
-    )?))
-    .collect::<Result<Vec<CertificateDer>, IOError>>()?;
+    let cert = CertificateDer::pem_reader_iter(File::open("../../examples/ssl/server.crt")?)
+        .collect::<Result<Vec<CertificateDer>, _>>()
+        .map_err(|err| IOError::new(ErrorKind::InvalidData, err))?;
 
-    let key = pkcs8_private_keys(&mut BufReader::new(File::open(
-        "../../examples/ssl/server.key",
-    )?))
-    .map(|key| key.map(PrivateKeyDer::from))
-    .collect::<Result<Vec<PrivateKeyDer>, IOError>>()?
-    .remove(0);
+    let key = PrivateKeyDer::from_pem_reader(File::open("../../examples/ssl/server.key")?)
+        .map_err(|err| IOError::new(ErrorKind::InvalidData, err))?;
 
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
