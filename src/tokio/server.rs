@@ -722,6 +722,31 @@ mod tests {
     use tokio_rustls::rustls;
     use tokio_rustls::rustls::crypto::CryptoProvider;
 
+    /// Installs the process-wide default `CryptoProvider` for whichever crypto
+    /// backend this test binary was built with (`_aws-lc-rs` or `_ring`).
+    ///
+    /// The default is install-once and process-global, so several TLS tests in
+    /// this binary race to install it; `Err` just means another test won and is
+    /// ignored.
+    ///
+    /// `ring::default_provider()` is deprecated since rustls 0.23.48 purely as an
+    /// advisory that *ring* lacks post-quantum key exchange. The `_ring` backend is
+    /// a supported pgwire feature (`server-api-ring` / `client-api-ring`), and this
+    /// is the only public constructor of a ring-backed `CryptoProvider` (the
+    /// `Ring` secure-random/key-provider types and `SUPPORTED_SIG_ALGS` are
+    /// private), so there is nothing to migrate to: the deprecation is suppressed
+    /// deliberately rather than obeyed.
+    fn install_test_crypto_provider() {
+        #[cfg(feature = "_aws-lc-rs")]
+        let _ = CryptoProvider::install_default(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        );
+        #[cfg(feature = "_ring")]
+        #[allow(deprecated)]
+        let _ =
+            CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
+    }
+
     fn load_test_server_config() -> Result<rustls::ServerConfig, IOError> {
         use rustls_pemfile::{certs, pkcs8_private_keys};
         use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -850,15 +875,7 @@ mod tests {
     async fn server_name_metadata_is_set_from_tls_sni_in_memory() {
         use std::net::SocketAddr;
 
-        // The default provider is process-global and install-once; another TLS
-        // test in this binary may have installed it already, so tolerate `Err`.
-        #[cfg(feature = "_aws-lc-rs")]
-        let _ = CryptoProvider::install_default(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        #[cfg(feature = "_ring")]
-        let _ =
-            CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
+        install_test_crypto_provider();
 
         // server and client rustls configs
         let server_cfg = Arc::new(load_test_server_config().expect("server config"));
@@ -1061,13 +1078,7 @@ mod tests {
     /// the handshake completes; the connection is refused instead.
     #[tokio::test]
     async fn pre_tls_plaintext_is_refused_before_the_tls_handshake() {
-        #[cfg(feature = "_aws-lc-rs")]
-        let _ = CryptoProvider::install_default(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        #[cfg(feature = "_ring")]
-        let _ =
-            CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
+        install_test_crypto_provider();
 
         let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let addr = spawn_recording_server(queries.clone()).await;
@@ -1106,13 +1117,7 @@ mod tests {
     /// and Query inside TLS) must keep working.
     #[tokio::test]
     async fn legit_tls_client_startup_and_query_still_works() {
-        #[cfg(feature = "_aws-lc-rs")]
-        let _ = CryptoProvider::install_default(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        #[cfg(feature = "_ring")]
-        let _ =
-            CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
+        install_test_crypto_provider();
 
         let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let addr = spawn_recording_server(queries.clone()).await;
@@ -1155,13 +1160,7 @@ mod tests {
         use std::net::SocketAddr;
         use tokio::net::{TcpListener, TcpStream};
 
-        #[cfg(feature = "_aws-lc-rs")]
-        let _ = CryptoProvider::install_default(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        #[cfg(feature = "_ring")]
-        let _ =
-            CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
+        install_test_crypto_provider();
 
         let server_cfg = Arc::new(load_test_server_config().expect("server config"));
         let acceptor = TlsAcceptor::from(server_cfg);
