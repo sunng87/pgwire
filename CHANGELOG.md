@@ -1,25 +1,25 @@
 # Changelog
-10;rgb:cdcd/d6d6/f4f4
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] - ReleaseDate
 
 ### Added
 
-- Add optional Jiff 1.0 support for PostgreSQL date and time types via `pg-type-jiff`.
+- Add optional Jiff 1.0 support for PostgreSQL date and time types via
+  `pg-type-jiff`. [#491]
 
 ### Changed
 
 - Chrono type support is no longer enabled by default. Enable `pg-type-chrono`
-  to keep using Chrono types with pgwire.
+  to keep using Chrono types with pgwire. [#491]
 - Replace the `x509-certificate` dependency, which unconditionally pulled in
   `ring`, with RustCrypto's `x509-cert` for computing `tls-server-end-point`
   channel-binding data. The `server-api-aws-lc-rs` and `client-api-aws-lc-rs`
-  backends no longer compile `ring`.
+  backends no longer compile `ring`. [#501]
 
 ### Fixed
 
@@ -27,7 +27,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   data: certificates whose signature algorithm does not imply SHA-384 or
   SHA-512 (Ed25519, SHA-224, RSA-PSS, ...) now use SHA-256 instead of being
   rejected by `configure_certificate`. ECDSA-with-SHA-512 certificates are
-  also accepted now.
+  also accepted now. [#501]
+- Channel binding is only enabled when client is using a secure
+  connection. [#495]
 
 ## [0.42.3] - 2026-11-13
 
