@@ -656,6 +656,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_manager_cancel_normalizes_cancel_request_key() {
+        let manager = Arc::new(ConnectionManager::new());
+        let startup_key = SecretKey::I32(12345);
+        let cancel_key = SecretKey::Bytes(bytes::Bytes::from(12345i32.to_be_bytes().to_vec()));
+
+        let (handle, _guard) = manager.register(1, startup_key);
+
+        let mut rx = handle.start_query().await;
+        assert!(manager.cancel(1, &cancel_key).await);
+        assert_eq!(rx.try_recv(), Ok(Some(())));
+    }
+
+    #[tokio::test]
     async fn connection_manager_cancel_unknown_connection() {
         let manager = Arc::new(ConnectionManager::new());
         assert!(!manager.cancel(999, &SecretKey::I32(0)).await);
