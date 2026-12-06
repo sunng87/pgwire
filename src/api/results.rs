@@ -787,6 +787,7 @@ pub struct CopyResponse {
     pub format: i8,
     pub columns: usize,
     pub data_stream: SendableCopyDataStream,
+    pub(crate) raw: bool,
 }
 
 impl std::fmt::Debug for CopyResponse {
@@ -804,21 +805,32 @@ impl CopyResponse {
     where
         S: Stream<Item = PgWireResult<CopyData>> + Send + 'static,
     {
-        if format == 1 {
-            let data_stream = data_stream.chain(stream::once(future::ready(Ok(
+        let data_stream: SendableCopyDataStream = if format == 1 {
+            Box::pin(data_stream.chain(stream::once(future::ready(Ok(
                 CopyEncoder::finish_copy_binary(),
-            ))));
-            CopyResponse {
-                format,
-                columns,
-                data_stream: Box::pin(data_stream),
-            }
+            )))))
         } else {
-            CopyResponse {
-                format,
-                columns,
-                data_stream: Box::pin(data_stream),
-            }
+            Box::pin(data_stream)
+        };
+        Self {
+            format,
+            columns,
+            data_stream,
+            raw: false,
+        }
+    }
+
+    /// Construct a COPY response with opaque payloads, e.g. replication data.
+    /// Unlike binary table COPY, these streams have no implicit trailer.
+    pub fn raw<S>(format: i8, columns: usize, data_stream: S) -> CopyResponse
+    where
+        S: Stream<Item = PgWireResult<CopyData>> + Send + 'static,
+    {
+        CopyResponse {
+            format,
+            columns,
+            data_stream: Box::pin(data_stream),
+            raw: true,
         }
     }
 

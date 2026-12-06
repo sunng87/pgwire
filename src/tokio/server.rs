@@ -31,6 +31,9 @@ use crate::messages::{
     SslNegotiationMetaMessage,
 };
 
+mod copy_both;
+pub use copy_both::drive_copy_both;
+
 /// startup timeout
 const STARTUP_TIMEOUT_MILLIS: u64 = 60_000;
 
@@ -592,8 +595,12 @@ macro_rules! process_socket_messages {
         let error_handler = $handlers.error_handler();
 
         let socket = &mut $socket;
+        crate::api::copy::enable_copy_both(socket, Duration::from_secs(60));
+        let mut next_messages = std::collections::VecDeque::new();
         loop {
-            let msg = if matches!(
+            let msg = if let Some(buffered) = next_messages.pop_front() {
+                Some(Ok(buffered))
+            } else if matches!(
                 socket.state(),
                 PgWireConnectionState::AwaitingStartup
                     | PgWireConnectionState::AuthenticationInProgress
@@ -620,7 +627,7 @@ macro_rules! process_socket_messages {
                 };
                 // `process_message` closes a CancelRequest's dedicated connection.
                 let is_cancel_request = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
-                if let Err(mut e) = process_message(
+                let dispatch = process_message(
                     msg,
                     socket,
                     startup_handler.clone(),
@@ -629,14 +636,26 @@ macro_rules! process_socket_messages {
                     copy_handler.clone(),
                     cancel_handler.clone(),
                 )
-                .await
-                {
+                .await;
+                let (result, wait_for_sync) = match dispatch {
+                    // A backend error aborts both COPY directions. PostgreSQL
+                    // recovers at Sync even for a simple-protocol COPY BOTH.
+                    Ok(()) => (
+                        drive_copy_both(socket, &*copy_handler, &mut next_messages).await,
+                        true,
+                    ),
+                    Err(err) => (Err(err), is_extended_query),
+                };
+                if matches!(result, Ok(false)) {
+                    break;
+                }
+                if let Err(mut e) = result {
                     error_handler.on_error(socket, &mut e);
                     // A FATAL error ends the session, as in PostgreSQL. Closing
                     // the socket only shuts down its write side, so break to
                     // drop it rather than wait for the client to hang up.
                     let is_fatal = e.is_fatal();
-                    process_error(socket, e, is_extended_query).await?;
+                    process_error(socket, e, wait_for_sync).await?;
                     if is_fatal {
                         break;
                     }

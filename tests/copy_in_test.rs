@@ -11,6 +11,7 @@
 //!   (previously it was always Idle).
 
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use futures::{Sink, SinkExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 
 use pgwire::api::Type;
@@ -492,4 +494,446 @@ async fn simple_copy_in_keeps_transaction_open() {
     assert_eq!(status, b"T");
 
     assert_eq!(&*received.lock().unwrap(), &[b"data".to_vec()]);
+}
+
+struct DuplexEcho {
+    outgoing: Mutex<Option<mpsc::Sender<PgWireResult<CopyData>>>>,
+    pending: Mutex<Option<mpsc::Receiver<PgWireResult<CopyData>>>>,
+    received: AtomicUsize,
+    hold_output_open: AtomicBool,
+    use_default_tag: AtomicBool,
+    release_callback: Notify,
+    cancel: Arc<pgwire::api::ConnectionHandle>,
+}
+
+impl DuplexEcho {
+    fn new() -> Self {
+        let (outgoing, pending) = mpsc::channel(1);
+        Self {
+            outgoing: Mutex::new(Some(outgoing)),
+            pending: Mutex::new(Some(pending)),
+            received: AtomicUsize::new(0),
+            hold_output_open: AtomicBool::new(false),
+            use_default_tag: AtomicBool::new(false),
+            release_callback: Notify::new(),
+            cancel: Arc::default(),
+        }
+    }
+
+    fn response(&self, query: &str) -> Response {
+        if query == "BEGIN" {
+            return Response::TransactionStart(Tag::new("BEGIN"));
+        }
+        if query != "COPY BOTH" && query != "COPY TABLE" {
+            return Response::Execution(Tag::new("OK"));
+        }
+        let receiver = self.pending.lock().unwrap().take().unwrap();
+        let echo = stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|chunk| (chunk, receiver))
+        });
+        if query == "COPY TABLE" {
+            Response::CopyBoth(CopyResponse::new(1, 1, echo))
+        } else {
+            Response::CopyBoth(CopyResponse::raw(1, 0, echo))
+        }
+    }
+}
+
+#[async_trait]
+impl SimpleQueryHandler for DuplexEcho {
+    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        client.session_extensions().insert(self.cancel.clone());
+        Ok(vec![self.response(query)])
+    }
+}
+
+#[async_trait]
+impl ExtendedQueryHandler for DuplexEcho {
+    type Statement = String;
+    type QueryParser = StringQueryParser;
+
+    fn query_parser(&self) -> Arc<Self::QueryParser> {
+        Arc::new(StringQueryParser)
+    }
+
+    async fn do_query<C>(
+        &self,
+        _client: &mut C,
+        portal: &Portal<String>,
+        _max_rows: usize,
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        Ok(self.response(&portal.statement.statement))
+    }
+}
+
+#[async_trait]
+impl CopyHandler for DuplexEcho {
+    async fn on_copy_data<C>(&self, _client: &mut C, data: CopyData) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.received.fetch_add(1, Ordering::Relaxed);
+        if data.data == b"end-output"[..] {
+            self.outgoing.lock().unwrap().take();
+            return Ok(());
+        }
+        let sender = self.outgoing.lock().unwrap().clone();
+        if let Some(sender) = sender {
+            let blocked = data.data == b"blocked"[..];
+            let output = if data.data == b"source-error"[..] {
+                Err(PgWireError::QueryCanceled)
+            } else {
+                Ok(data)
+            };
+            sender.send(output).await.unwrap();
+            if blocked {
+                self.release_callback.notified().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let sender = if self.hold_output_open.load(Ordering::Relaxed) {
+            None
+        } else {
+            self.outgoing.lock().unwrap().take()
+        };
+        if let Some(sender) = sender {
+            sender
+                .send(Ok(CopyData::new(bytes::Bytes::from_static(b"tail"))))
+                .await
+                .unwrap();
+        }
+        if self.use_default_tag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let tag = Tag::new("COPY").with_rows(self.received.load(Ordering::Relaxed));
+        client
+            .send(PgWireBackendMessage::CommandComplete(tag.into()))
+            .await?;
+        Ok(())
+    }
+}
+
+struct DuplexHandlers(Arc<DuplexEcho>);
+
+impl PgWireServerHandlers for DuplexHandlers {
+    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+        self.0.clone()
+    }
+    fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        self.0.clone()
+    }
+    fn copy_handler(&self) -> Arc<impl CopyHandler> {
+        self.0.clone()
+    }
+}
+
+async fn duplex_session() -> (RawClient, Arc<DuplexEcho>, tokio::task::JoinHandle<()>) {
+    let echo = Arc::new(DuplexEcho::new());
+    let handlers = DuplexHandlers(echo.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        process_socket(stream, None, handlers).await.unwrap();
+    });
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    (client, echo, server)
+}
+
+#[tokio::test]
+async fn copy_both_echoes_data_before_either_side_finishes() {
+    let (mut client, echo, server) = duplex_session().await;
+    client.query("BEGIN").await;
+    client.expect_ready_for_query().await;
+    client.query("COPY BOTH").await;
+    assert_eq!(client.next_message().await, (b'W', vec![1, 0, 0]));
+    // The client releases the pending input callback only after observing
+    // the streamed response; polling the directions serially deadlocks.
+    client.copy_data(b"blocked").await;
+    assert_eq!(client.next_message().await, (b'd', b"blocked".to_vec()));
+    echo.release_callback.notify_one();
+    for payload in [&b""[..], &b"second"[..], &[0xff, 0xff][..]] {
+        client.copy_data(payload).await;
+        assert_eq!(client.next_message().await, (b'd', payload.to_vec()));
+    }
+    client.copy_done().await;
+    assert_eq!(client.next_message().await, (b'd', b"tail".to_vec()));
+    assert_eq!(client.next_message().await, (b'c', vec![]));
+    assert_eq!(client.next_message().await, (b'C', b"COPY 4\0".to_vec()));
+    assert_eq!(client.next_message().await, (b'Z', b"T".to_vec()));
+    client.query("SELECT 1").await;
+    assert_eq!(client.next_message().await, (b'C', b"OK\0".to_vec()));
+    client.expect_ready_for_query().await;
+    drop(client);
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn copy_both_backend_half_close_still_accepts_input() {
+    let (mut client, _, server) = duplex_session().await;
+    client.query("COPY BOTH").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    client.copy_data(b"end-output").await;
+    assert_eq!(client.next_message().await, (b'c', vec![]));
+    client.copy_data(b"more input").await;
+    client.copy_done().await;
+    assert_eq!(client.next_message().await, (b'C', b"COPY 2\0".to_vec()));
+    assert_eq!(client.next_message().await, (b'Z', b"I".to_vec()));
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn extended_copy_both_keeps_terminal_sync() {
+    let (mut client, _, server) = duplex_session().await;
+    client.parse("COPY BOTH").await;
+    client.bind().await;
+    client.execute().await;
+    client.sync().await; // Early Sync is part of the Execute pipeline.
+    assert_eq!(client.expect("WE").await.0, b'W');
+    client.copy_data(b"x").await;
+    assert_eq!(client.next_message().await, (b'd', b"x".to_vec()));
+    // Terminal Sync can arrive before the iterator emits its final data.
+    client.write_raw(b"c\0\0\0\x04S\0\0\0\x04").await;
+    assert_eq!(client.next_message().await, (b'd', b"tail".to_vec()));
+    assert_eq!(client.next_message().await, (b'c', vec![]));
+    assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
+    assert_eq!(client.next_message().await, (b'Z', b"I".to_vec()));
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_both_errors_abort_both_directions_until_sync() {
+    for source_error in [false, true] {
+        let (mut client, _, server) = duplex_session().await;
+        client.query("COPY BOTH").await;
+        assert_eq!(client.next_message().await.0, b'W');
+        if source_error {
+            client.copy_data(b"source-error").await;
+        } else {
+            client.send(b'f', b"abort\0").await;
+        }
+        assert_eq!(client.next_message().await.0, b'E');
+        client.query("ignored before Sync").await;
+        client.sync().await;
+        assert_eq!(client.next_message().await, (b'Z', b"I".to_vec()));
+        client.query("next query").await;
+        assert_eq!(client.next_message().await, (b'C', b"OK\0".to_vec()));
+        client.expect_ready_for_query().await;
+        drop(client);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn copy_both_disconnect_releases_pending_callback_and_iterator() {
+    let (mut client, echo, server) = duplex_session().await;
+    client.query("COPY BOTH").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    client.copy_data(b"blocked").await;
+    assert_eq!(client.next_message().await, (b'd', b"blocked".to_vec()));
+    drop(client);
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+}
+
+#[tokio::test]
+async fn copy_both_abort_interrupts_pending_callback() {
+    for cancel_request in [false, true] {
+        let (mut client, echo, server) = duplex_session().await;
+        client.query("COPY BOTH").await;
+        assert_eq!(client.next_message().await.0, b'W');
+        client.copy_data(b"blocked").await;
+        assert_eq!(client.next_message().await, (b'd', b"blocked".to_vec()));
+        if cancel_request {
+            assert!(echo.cancel.cancel().await);
+        } else {
+            client.send(b'f', b"abort\0").await;
+        }
+        assert_eq!(client.next_message().await.0, b'E');
+        client.sync().await;
+        client.expect_ready_for_query().await;
+        assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+        drop(client);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn copy_both_rejects_data_after_frontend_half_close() {
+    let (mut client, echo, server) = duplex_session().await;
+    echo.hold_output_open.store(true, Ordering::Relaxed);
+    client.query("COPY BOTH").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    client.copy_done().await;
+    client.copy_data(b"too late").await;
+    let (tag, error) = client.next_message().await;
+    assert_eq!(tag, b'E');
+    assert!(error.windows(6).any(|bytes| bytes == b"C08P01"));
+    client.sync().await;
+    client.expect_ready_for_query().await;
+    drop(client);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn copy_both_disconnect_after_pipelined_sync_drops_producer() {
+    let (mut client, echo, server) = duplex_session().await;
+    echo.hold_output_open.store(true, Ordering::Relaxed);
+    client.parse("COPY BOTH").await;
+    client.bind().await;
+    client.execute().await;
+    assert_eq!(client.expect("WE").await.0, b'W');
+    client.write_raw(b"c\0\0\0\x04S\0\0\0\x04").await;
+    drop(client);
+    timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+}
+
+#[tokio::test]
+async fn copy_both_detects_disconnect_beyond_the_next_command() {
+    for terminate in [true, false] {
+        let (mut client, echo, server) = duplex_session().await;
+        echo.hold_output_open.store(true, Ordering::Relaxed);
+        client.parse("COPY BOTH").await;
+        client.bind().await;
+        client.execute().await;
+        assert_eq!(client.expect("WE").await.0, b'W');
+        client.copy_done().await;
+        client.sync().await;
+        client.query("SELECT 1").await;
+        if terminate {
+            client.send(b'X', &[]).await;
+        }
+        // Terminate must work even if the peer waits for the server to close.
+        let _keep_socket_open = terminate.then_some(client);
+        timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(echo.outgoing.lock().unwrap().as_ref().unwrap().is_closed());
+    }
+}
+
+#[tokio::test]
+async fn next_copy_both_consumes_previously_buffered_input_first() {
+    use pgwire::api::copy::enable_copy_both;
+    use pgwire::api::{DefaultClient, PgWireConnectionState};
+    use pgwire::messages::simplequery::Query;
+    use pgwire::tokio::server::{PgWireMessageServerCodec, drive_copy_both};
+    use tokio_util::codec::Framed;
+
+    let (transport, _peer) = tokio::io::duplex(4096);
+    let info = DefaultClient::<String>::new(([127, 0, 0, 1], 5432).into(), false);
+    let mut socket = Framed::new(transport, PgWireMessageServerCodec::new(info));
+    socket.set_state(PgWireConnectionState::ReadyForQuery);
+    enable_copy_both(&socket, Duration::from_secs(1));
+    let handler = DuplexEcho::new();
+    handler
+        .on_query(&mut socket, Query::new("COPY BOTH".to_owned()))
+        .await
+        .unwrap();
+    let mut queued = [
+        PgWireFrontendMessage::CopyData(CopyData::new(bytes::Bytes::from_static(b"cached"))),
+        PgWireFrontendMessage::CopyDone(CopyDone::new()),
+        PgWireFrontendMessage::Query(Query::new("later".to_owned())),
+    ]
+    .into();
+    let connected = timeout(
+        Duration::from_secs(1),
+        drive_copy_both(&mut socket, &handler, &mut queued),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(connected);
+    assert_eq!(handler.received.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(queued.pop_front(), Some(PgWireFrontendMessage::Query(q)) if q.query == "later")
+    );
+    assert!(queued.is_empty());
+}
+
+#[tokio::test]
+async fn standalone_copy_both_streams_to_a_plain_sink() {
+    use futures::StreamExt;
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let mut sink = tx.sink_map_err(std::io::Error::other);
+    let chunks = stream::iter(
+        [&b""[..], &b"payload"[..]].map(|data| Ok(CopyData::new(bytes::Bytes::from_static(data)))),
+    );
+    pgwire::api::copy::send_copy_both_response(&mut sink, CopyResponse::new(1, 1, chunks))
+        .await
+        .unwrap();
+    drop(sink);
+    let frames: Vec<_> = rx.collect().await;
+    assert!(matches!(&frames[..], [
+        BackendMessage::CopyBothResponse(_), BackendMessage::CopyData(row),
+        BackendMessage::CopyData(trailer), BackendMessage::CopyDone(_),
+        BackendMessage::CommandComplete(tag)
+    ] if row.data.as_ref() == b"payload" && trailer.data.as_ref() == [0xff, 0xff] && tag.tag == "COPY 1"));
+}
+
+#[tokio::test]
+async fn duplex_fallback_tag_counts_table_rows_or_raw_frames() {
+    for raw in [false, true] {
+        let (mut client, echo, server) = duplex_session().await;
+        echo.use_default_tag.store(true, Ordering::Relaxed);
+        client
+            .query(if raw { "COPY BOTH" } else { "COPY TABLE" })
+            .await;
+        assert_eq!(client.next_message().await.0, b'W');
+        client.copy_data(b"").await;
+        client.copy_data(b"payload").await;
+        if raw {
+            assert_eq!(client.next_message().await, (b'd', vec![]));
+        }
+        assert_eq!(client.next_message().await, (b'd', b"payload".to_vec()));
+        if raw {
+            client.copy_data(&[0xff, 0xff]).await;
+            assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+        }
+        client.copy_done().await;
+        assert_eq!(client.next_message().await, (b'd', b"tail".to_vec()));
+        if !raw {
+            assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+        }
+        assert_eq!(client.next_message().await, (b'c', vec![]));
+        let tag = if raw { b"COPY 4\0" } else { b"COPY 2\0" };
+        assert_eq!(client.next_message().await, (b'C', tag.to_vec()));
+        client.expect_ready_for_query().await;
+        drop(client);
+        server.await.unwrap();
+    }
 }
