@@ -98,7 +98,8 @@ impl ProxyProtocolConfig {
 /// [`ensure_proxy_protocol`].
 ///
 /// `process_socket` and `negotiate_tls` accept it; a plain `TcpStream` converts
-/// into it without a header.
+/// into it without a header, so a header on it always comes from
+/// [`ensure_proxy_protocol`].
 #[derive(Debug)]
 pub struct ProxiedTcpStream {
     stream: TcpStream,
@@ -144,11 +145,6 @@ impl AsyncWrite for ProxiedTcpStream {
 }
 
 impl ProxiedTcpStream {
-    /// Attaches an already parsed header to a stream.
-    pub fn new(stream: TcpStream, proxy: Option<ProxyHeader>) -> Self {
-        Self { stream, proxy }
-    }
-
     /// The parsed header, if any.
     pub fn proxy_header(&self) -> Option<&ProxyHeader> {
         self.proxy.as_ref()
@@ -340,6 +336,20 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
         return Err(invalid(format!("unexpected byte {byte:#04x}")));
     }
 
+    // The rest of an UNKNOWN line is ignored, and `ppp` only tolerates a short one.
+    let line = &buf[..buf.len() - 2];
+    if let Some(tail) = line.strip_prefix(b"PROXY UNKNOWN")
+        && (tail.is_empty() || tail[0] == b' ')
+    {
+        return Ok(ProxyHeader {
+            version: ProxyVersion::V1,
+            command: ProxyCommand::Proxy,
+            client: None,
+            destination: None,
+            tlvs: Vec::new(),
+        });
+    }
+
     let header = v1::Header::try_from(buf).map_err(|error| invalid(error.to_string()))?;
     let (client, destination) = match header.addresses {
         v1::Addresses::Tcp4(addresses) => tcp_address_pair(
@@ -368,42 +378,42 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
 
 /// Parses a complete version 2 header.
 fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
-    let header = v2::Header::try_from(buf).map_err(|error| invalid(error.to_string()))?;
-    // `ppp` accepts datagram headers.
-    if header.protocol == v2::Protocol::Datagram {
-        return Err(invalid("datagram connections are not supported"));
-    }
-
-    let command = match header.command {
-        v2::Command::Local => ProxyCommand::Local,
-        v2::Command::Proxy => ProxyCommand::Proxy,
-    };
-    // The address block of a LOCAL header is ignored.
-    if command == ProxyCommand::Local {
+    // LOCAL is the proxy's own connection: the whole address block is ignored,
+    // whatever family, protocol or length it declares.
+    if buf[12] & 0x0F == 0x00 {
         return Ok(ProxyHeader {
             version: ProxyVersion::V2,
-            command,
+            command: ProxyCommand::Local,
             client: None,
             destination: None,
             tlvs: Vec::new(),
         });
     }
 
+    let header = v2::Header::try_from(buf).map_err(|error| invalid(error.to_string()))?;
+    // `ppp` accepts datagram headers.
+    if header.protocol == v2::Protocol::Datagram {
+        return Err(invalid("datagram connections are not supported"));
+    }
+    // Only a TCP stream carries usable endpoints: `ppp` decodes addresses by
+    // family alone, also for an unspecified transport.
+    let stream = header.protocol == v2::Protocol::Stream;
     let (client, destination) = match header.addresses {
-        v2::Addresses::IPv4(addresses) => tcp_address_pair(
+        v2::Addresses::IPv4(addresses) if stream => tcp_address_pair(
             addresses.source_address,
             addresses.source_port,
             addresses.destination_address,
             addresses.destination_port,
         ),
-        v2::Addresses::IPv6(addresses) => tcp_address_pair(
+        v2::Addresses::IPv6(addresses) if stream => tcp_address_pair(
             addresses.source_address,
             addresses.source_port,
             addresses.destination_address,
             addresses.destination_port,
         ),
-        // Not representable as `SocketAddr`: the real endpoints apply.
-        v2::Addresses::Unix(_) | v2::Addresses::Unspecified => (None, None),
+        // Unspecified transport, AF_UNIX or unspecified family: the real
+        // endpoints apply.
+        _ => (None, None),
     };
 
     let mut tlvs = Vec::new();
@@ -417,7 +427,7 @@ fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
 
     Ok(ProxyHeader {
         version: ProxyVersion::V2,
-        command,
+        command: ProxyCommand::Proxy,
         client,
         destination,
         tlvs,
@@ -582,11 +592,14 @@ mod tests {
         assert_eq!(header.client, Some(parse_addr("[2001:db8::1]:42292")));
         assert_eq!(header.destination, Some(parse_addr("[2001:db8::2]:5433")));
 
-        // Anything may follow UNKNOWN before the CRLF; no address is carried.
-        let (length, header) = parse_complete(&v1_line("UNKNOWN anything goes"));
-        assert_eq!(length, "PROXY UNKNOWN anything goes\r\n".len());
-        assert_eq!(header.client, None);
-        assert_eq!(header.destination, None);
+        // Anything may follow UNKNOWN before the CRLF, however long; no address
+        // is carried.
+        for fields in ["UNKNOWN", "UNKNOWN ", "UNKNOWN a b c d e f g h i j"] {
+            let (length, header) = parse_complete(&v1_line(fields));
+            assert_eq!(length, format!("PROXY {fields}\r\n").len(), "{fields:?}");
+            assert_eq!(header.client, None, "{fields:?}");
+            assert_eq!(header.destination, None, "{fields:?}");
+        }
 
         let mut body = tcp4_body();
         body.extend(tlv(ProxyTlv::ALPN, b"postgresql"));
@@ -614,26 +627,35 @@ mod tests {
 
     #[test]
     fn local_and_unaddressable_headers_carry_no_client_address() {
-        // LOCAL: the proxy's own connection, e.g. a health check. The body is ignored.
-        let (length, header) = parse_complete(&v2_header(0x20, 0x00, &[]));
-        assert_eq!(length, 16);
-        assert_eq!(header.command, ProxyCommand::Local);
-        assert_eq!(header.client, None);
-        assert_eq!(header.destination, None);
-        assert!(header.tlvs.is_empty());
-        let (_, header) = parse_complete(&v2_header(0x20, 0x11, &tcp4_body()));
-        assert_eq!(header.command, ProxyCommand::Local);
-        assert_eq!(header.client, None);
-
-        // Unspecified family and AF_UNIX stream: no `SocketAddr`, the real
-        // endpoints apply.
-        for input in [
-            v2_header(0x21, 0x00, &[]),
-            v2_header(0x21, 0x31, &[0u8; 216]),
+        // LOCAL: the proxy's own connection, e.g. a health check. The whole
+        // address block is ignored, whatever family, protocol or length it
+        // declares.
+        for (fam, body) in [
+            (0x00, vec![]),
+            (0x11, tcp4_body()),
+            (0x99, vec![]),              // unassigned family
+            (0x12, vec![0; 12]),         // datagram
+            (0x11, vec![1, 2, 3, 4, 5]), // shorter than the address block
         ] {
-            let (_, header) = parse_complete(&input);
-            assert_eq!(header.command, ProxyCommand::Proxy);
+            let (length, header) = parse_complete(&v2_header(0x20, fam, &body));
+            assert_eq!(length, 16 + body.len());
+            assert_eq!(header.command, ProxyCommand::Local);
             assert_eq!(header.client, None);
+            assert_eq!(header.destination, None);
+            assert!(header.tlvs.is_empty());
+        }
+
+        // No usable endpoints without a TCP stream: unspecified transport or
+        // family, or AF_UNIX. The real endpoints apply.
+        for (fam, body) in [
+            (0x00, vec![]),
+            (0x10, tcp4_body()), // IPv4, unspecified transport
+            (0x20, tcp6_body()), // IPv6, unspecified transport
+            (0x31, vec![0u8; 216]),
+        ] {
+            let (_, header) = parse_complete(&v2_header(0x21, fam, &body));
+            assert_eq!(header.command, ProxyCommand::Proxy);
+            assert_eq!(header.client, None, "fam={fam:#04x}");
         }
     }
 
@@ -643,6 +665,7 @@ mod tests {
         for input in [
             &b"PROXY UNKNOWN \0\r\n"[..],                 // NUL in the tail
             b"PROXY UNKNOWN \0",                          // ... even before the CRLF
+            b"PROXY UNKNOWNX\r\n",                        // not the UNKNOWN token
             b"PROXY TCP4 10.0.0.1 192.168.1.1 80 5432\n", // a lone LF is no line ending
             b"PROXY TCP4 10.0.0.1 192.168.1.1 80 5432\r\r\n",
         ] {

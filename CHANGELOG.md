@@ -22,6 +22,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - `process_socket` and `negotiate_tls` take `impl Into<ProxiedTcpStream>`
   instead of `TcpStream`. Existing call sites compile unchanged: a plain
   `TcpStream` converts into a `ProxiedTcpStream` without a header. [#503]
+- `PgWireError` has a new variant, `ProxyProtocolError`. Exhaustive matches on
+  it need a wildcard arm. [#503]
 
 ## [0.43.0] - 2026-12-05
 
