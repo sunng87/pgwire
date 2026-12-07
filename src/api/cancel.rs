@@ -11,7 +11,7 @@ pub trait CancelHandler: Send + Sync {
     /// Called when a client sends a cancel request.
     async fn on_cancel_request(&self, cancel_request: CancelRequest);
 
-    /// Called when a TCP client disconnects while one of its messages is being
+    /// Called when a client disconnects while one of its messages is being
     /// processed after startup. `cancel_request` carries the session's backend key.
     ///
     /// The message processing has already started and runs concurrently with

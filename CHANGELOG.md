@@ -18,7 +18,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `PgWireError::ProxyProtocolError(ProxyProtocolErrorReason)`; IPv4-mapped
   IPv6 addresses are treated as IPv4, in headers and in `trusted_networks`.
   [#503]
-- Server: detect TCP client disconnects (EOF or read error, including a
+- Server: detect client disconnects (EOF or read error, including a
   write-half shutdown) while a message is being processed after startup, and
   notify the new `CancelHandler::on_client_disconnect`. [#496]
 - `DefaultCancelHandler::cancel_on_disconnect` makes the default handler cancel

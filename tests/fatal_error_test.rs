@@ -1,14 +1,16 @@
 //! Connection termination after fatal errors, cancel requests, and client shutdown.
 
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::{Sink, stream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -26,6 +28,8 @@ use pgwire::messages::startup::{SecretKey, Startup};
 use pgwire::messages::terminate::Terminate;
 use pgwire::messages::{Message, PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::tokio::process_socket;
+#[cfg(unix)]
+use pgwire::tokio::process_socket_unix;
 
 /// Rejects every connection at startup and every query, each with its own
 /// severity.
@@ -89,12 +93,28 @@ async fn connect(
     handlers: impl PgWireServerHandlers + Send,
 ) -> (TcpStream, JoinHandle<std::io::Result<()>>) {
     let (mut client, server) = serve(handlers).await;
+    send_startup(&mut client).await;
+    (client, server)
+}
+
+/// Serves one Unix socket connection and sends it a StartupMessage. Returns
+/// the client socket, still open, and the server task.
+#[cfg(unix)]
+async fn connect_unix(
+    handlers: impl PgWireServerHandlers + Send + 'static,
+) -> (UnixStream, JoinHandle<std::io::Result<()>>) {
+    let (mut client, server_socket) = UnixStream::pair().unwrap();
+    let server = tokio::spawn(process_socket_unix(server_socket, handlers));
+    send_startup(&mut client).await;
+    (client, server)
+}
+
+async fn send_startup(client: &mut (impl AsyncWrite + Unpin)) {
     let mut startup = Startup::new();
     startup
         .parameters
         .insert("user".to_owned(), "postgres".to_owned());
-    send(&mut client, &startup).await;
-    (client, server)
+    send(client, &startup).await;
 }
 
 /// Serves one connection. Returns the client socket and the server task.
@@ -112,14 +132,14 @@ async fn serve(
     (client, server)
 }
 
-async fn send(client: &mut TcpStream, message: &impl Message) {
+async fn send(client: &mut (impl AsyncWrite + Unpin), message: &impl Message) {
     let mut buf = BytesMut::new();
     message.encode(&mut buf).unwrap();
     client.write_all(&buf).await.unwrap();
 }
 
 /// Reads one backend message and returns its type byte.
-async fn read_message(client: &mut TcpStream) -> u8 {
+async fn read_message(client: &mut (impl AsyncRead + Unpin)) -> u8 {
     let tag = client.read_u8().await.unwrap();
     let len = client.read_i32().await.unwrap() as usize;
     let mut body = vec![0; len - 4];
@@ -127,7 +147,7 @@ async fn read_message(client: &mut TcpStream) -> u8 {
     tag
 }
 
-async fn wait_for_startup(client: &mut TcpStream) {
+async fn wait_for_startup(client: &mut (impl AsyncRead + Unpin)) {
     timeout(Duration::from_secs(5), async {
         while read_message(client).await != b'Z' {}
     })
@@ -304,7 +324,23 @@ impl PgWireServerHandlers for CancelAwareProcessor {
 #[tokio::test]
 async fn client_write_shutdown_lets_dispatch_finish_after_cancellation() {
     let processor = CancelAwareProcessor::default();
-    let (mut client, server) = connect(processor.clone()).await;
+    let (client, server) = connect(processor.clone()).await;
+    assert_write_shutdown_lets_dispatch_finish(client, server, processor).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_client_write_shutdown_lets_dispatch_finish_after_cancellation() {
+    let processor = CancelAwareProcessor::default();
+    let (client, server) = connect_unix(processor.clone()).await;
+    assert_write_shutdown_lets_dispatch_finish(client, server, processor).await;
+}
+
+async fn assert_write_shutdown_lets_dispatch_finish(
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    server: JoinHandle<std::io::Result<()>>,
+    processor: CancelAwareProcessor,
+) {
     wait_for_startup(&mut client).await;
     send(&mut client, &Query::new("SELECT 1".to_owned())).await;
     timeout(
@@ -324,11 +360,12 @@ async fn client_write_shutdown_lets_dispatch_finish_after_cancellation() {
     assert_server_ends(server).await;
 }
 
-/// Records queries; "SELECT 1" blocks until released.
+/// Records queries and disconnects; "SELECT 1" blocks until released.
 #[derive(Clone, Default)]
 struct PipelineProcessor {
     release_first_query: Arc<Notify>,
     queries: Arc<Mutex<Vec<String>>>,
+    disconnects: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -343,7 +380,20 @@ impl SimpleQueryHandler for PipelineProcessor {
         if query == "SELECT 1" {
             self.release_first_query.notified().await;
         }
+        // Lets the server observe the EOF while this query runs.
+        tokio::task::yield_now().await;
         Ok(vec![Response::Execution(Tag::new("SELECT"))])
+    }
+}
+
+#[async_trait]
+impl CancelHandler for PipelineProcessor {
+    async fn on_cancel_request(&self, _: CancelRequest) {
+        panic!("a disconnect was reported as a CancelRequest");
+    }
+
+    async fn on_client_disconnect(&self, _: CancelRequest) {
+        self.disconnects.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -351,21 +401,44 @@ impl PgWireServerHandlers for PipelineProcessor {
     fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
         Arc::new(self.clone())
     }
+
+    fn cancel_handler(&self) -> Arc<impl CancelHandler> {
+        Arc::new(self.clone())
+    }
 }
 
 #[tokio::test]
-async fn query_pipelined_before_write_shutdown_still_runs() {
+async fn queries_pipelined_before_write_shutdown_all_run() {
     let processor = PipelineProcessor::default();
-    let (mut client, server) = connect(processor.clone()).await;
+    let (client, server) = connect(processor.clone()).await;
+    assert_pipelined_queries_run(client, server, processor).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_queries_pipelined_before_write_shutdown_all_run() {
+    let processor = PipelineProcessor::default();
+    let (client, server) = connect_unix(processor.clone()).await;
+    assert_pipelined_queries_run(client, server, processor).await;
+}
+
+async fn assert_pipelined_queries_run(
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    server: JoinHandle<std::io::Result<()>>,
+    processor: PipelineProcessor,
+) {
+    const QUERIES: [&str; 3] = ["SELECT 1", "SELECT 2", "SELECT 3"];
     wait_for_startup(&mut client).await;
-    send(&mut client, &Query::new("SELECT 1".to_owned())).await;
-    send(&mut client, &Query::new("SELECT 2".to_owned())).await;
+    for query in QUERIES {
+        send(&mut client, &Query::new(query.to_owned())).await;
+    }
     client.shutdown().await.unwrap();
-    // The server reads "SELECT 2" while "SELECT 1" runs, so its EOF is
-    // readable as soon as "SELECT 2" is decoded.
+    // The server buffers the later queries while "SELECT 1" runs, so the EOF
+    // is readable as soon as the last one is decoded.
     sleep(Duration::from_millis(25)).await;
     processor.release_first_query.notify_one();
 
     assert_server_ends(server).await;
-    assert_eq!(*processor.queries.lock().unwrap(), ["SELECT 1", "SELECT 2"]);
+    assert_eq!(*processor.queries.lock().unwrap(), QUERIES);
+    assert_eq!(processor.disconnects.load(Ordering::Relaxed), 1);
 }

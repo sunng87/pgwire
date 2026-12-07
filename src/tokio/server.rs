@@ -7,11 +7,11 @@ use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 use rustls_pki_types::CertificateDer;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::time::{Duration, sleep};
+use tokio::time::{Duration, Sleep, sleep};
 use tokio::{join, select};
 #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 use tokio_rustls::server::TlsStream;
@@ -577,8 +577,24 @@ pub async fn negotiate_tls<S>(
     Ok(None)
 }
 
+/// Splits a negotiated socket so disconnects can be detected while writing.
+/// Bytes already buffered by the `Framed` are carried over.
+fn split_transport<S>(
+    socket: Framed<MaybeTls, PgWireMessageServerCodec<S>>,
+) -> (
+    ReadHalf<MaybeTls>,
+    BytesMut,
+    Framed<WriteHalf<MaybeTls>, PgWireMessageServerCodec<S>>,
+) {
+    let parts = socket.into_parts();
+    let (reader, writer) = tokio::io::split(parts.io);
+    let mut write_parts = FramedParts::new(writer, parts.codec);
+    write_parts.write_buf = parts.write_buf;
+    (reader, parts.read_buf, Framed::from_parts(write_parts))
+}
+
 async fn next_frontend_message<S>(
-    reader: &mut ReadHalf<MaybeTls>,
+    reader: &mut (impl AsyncRead + Unpin),
     codec: &mut PgWireMessageServerCodec<S>,
     buffer: &mut BytesMut,
 ) -> Option<PgWireFrontendMessage> {
@@ -600,13 +616,14 @@ async fn probe_disconnect(reader: &mut (impl AsyncRead + Unpin), buffer: &mut By
     !matches!(reader.read_buf(buffer).await, Ok(1..))
 }
 
-/// Dispatches a message until it completes or the client disconnects.
-/// On disconnect, the dispatch and the disconnect callback both finish before the session closes.
-async fn dispatch_until_disconnect<F>(
-    dispatch_message: impl Future<Output = io::Result<bool>>,
+/// Dispatches a message, running the disconnect callback concurrently if the
+/// client disconnects first. Returns the dispatch result and whether the client
+/// disconnected.
+async fn dispatch_until_disconnect<T, F>(
+    dispatch_message: impl Future<Output = T>,
     probe_is_disconnected: impl Future<Output = bool>,
     disconnect_callback: impl FnOnce() -> F,
-) -> io::Result<bool>
+) -> (T, bool)
 where
     F: Future<Output = ()>,
 {
@@ -615,42 +632,56 @@ where
     // EOF is already readable, before the callback can cancel it.
     select! {
         biased;
-        result = dispatch_message.as_mut() => return result,
+        result = dispatch_message.as_mut() => return (result, false),
         true = probe_is_disconnected => {}
     }
-    let _ = join!(
+    let ((), result) = join!(
         biased;
         disconnect_callback(),
         dispatch_message
     );
-    Ok(true)
+    (result, true)
 }
 
 /// Process messages on an already-negotiated socket.
 ///
 /// This is the common message processing loop shared by both TCP and Unix sockets.
-macro_rules! process_socket_messages {
-    ($socket:ident, $startup_timeout:ident, $handlers:ident, $read:expr, $probe:expr) => {{
-        let startup_handler = $handlers.startup_handler();
-        let simple_query_handler = $handlers.simple_query_handler();
-        let extended_query_handler = $handlers.extended_query_handler();
-        let copy_handler = $handlers.copy_handler();
-        let cancel_handler = $handlers.cancel_handler();
-        let error_handler = $handlers.error_handler();
+///
+/// Buffered frontend input defers disconnect detection until the buffer is empty.
+/// A dedicated cancel request runs to completion.
+fn process_socket_messages<H, EQ>(
+    socket: Framed<MaybeTls, PgWireMessageServerCodec<EQ::Statement>>,
+    mut startup_timeout: Pin<&mut Sleep>,
+    handlers: &H,
+    extended_query_handler: Arc<EQ>,
+) -> impl Future<Output = io::Result<()>>
+where
+    H: PgWireServerHandlers,
+    EQ: ExtendedQueryHandler,
+{
+    let startup_handler = handlers.startup_handler();
+    let simple_query_handler = handlers.simple_query_handler();
+    let copy_handler = handlers.copy_handler();
+    let cancel_handler = handlers.cancel_handler();
+    let error_handler = handlers.error_handler();
+    async move {
+        let (mut reader, mut read_buffer, mut socket) = split_transport(socket);
+        let mut disconnected = false;
 
         loop {
             let starting_up = matches!(
-                $socket.state(),
+                socket.state(),
                 PgWireConnectionState::AwaitingStartup
                     | PgWireConnectionState::AuthenticationInProgress
             );
+            let next_msg = next_frontend_message(&mut reader, socket.codec_mut(), &mut read_buffer);
             let msg = if starting_up {
                 select! {
-                    _ = &mut $startup_timeout => None,
-                    msg = $read => msg,
+                    _ = &mut startup_timeout => None,
+                    msg = next_msg => msg,
                 }
             } else {
-                $read.await
+                next_msg.await
             };
 
             let Some(msg) = msg else {
@@ -663,16 +694,16 @@ macro_rules! process_socket_messages {
             if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
                 break;
             }
-            let is_extended_query = match $socket.state() {
+            let is_extended_query = match socket.state() {
                 PgWireConnectionState::CopyInProgress(is_extended_query) => is_extended_query,
                 _ => msg.is_extended_query(),
             };
             let is_cancel_request = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
-            let (pid, secret_key) = $socket.pid_and_secret_key();
+            let (pid, secret_key) = socket.pid_and_secret_key();
             let dispatch = async {
-                if let Err(mut e) = process_message(
+                let Err(mut e) = process_message(
                     msg,
-                    &mut $socket,
+                    &mut socket,
                     startup_handler.clone(),
                     simple_query_handler.clone(),
                     extended_query_handler.clone(),
@@ -680,39 +711,47 @@ macro_rules! process_socket_messages {
                     cancel_handler.clone(),
                 )
                 .await
-                {
-                    error_handler.on_error(&$socket, &mut e);
-                    // A FATAL error ends the session, as in PostgreSQL. Closing
-                    // the socket only shuts down its write side, so break to
-                    // drop it rather than wait for the client to hang up.
-                    let is_fatal = e.is_fatal();
-                    process_error(&mut $socket, e, is_extended_query).await?;
-                    return Ok::<_, io::Error>(is_fatal);
-                }
-                Ok(false)
+                else {
+                    return Ok(false);
+                };
+                error_handler.on_error(&socket, &mut e);
+                // A FATAL error ends the session, as in PostgreSQL. Closing
+                // the socket only shuts down its write side, so break to
+                // drop it rather than wait for the client to hang up.
+                let is_fatal = e.is_fatal();
+                process_error(&mut socket, e, is_extended_query).await?;
+                Ok::<_, io::Error>(is_fatal)
             };
-            let close = if starting_up {
-                dispatch.await? || is_cancel_request
+            let close = if starting_up || disconnected {
+                dispatch.await?
             } else {
-                dispatch_until_disconnect(dispatch, $probe, || {
-                    cancel_handler.on_client_disconnect(CancelRequest::new(pid, secret_key))
-                })
-                .await?
+                let (result, now_disconnected) = dispatch_until_disconnect(
+                    dispatch,
+                    probe_disconnect(&mut reader, &mut read_buffer),
+                    || cancel_handler.on_client_disconnect(CancelRequest::new(pid, secret_key)),
+                )
+                .await;
+                disconnected = now_disconnected;
+                result?
             };
-            if close {
+            if close || is_cancel_request {
                 break;
             }
         }
-    }};
+        Ok(())
+    }
 }
 
 /// Process Unix domain socket connection.
+///
+/// A read error or EOF, including a write-half shutdown, ends the session.
+/// See [`CancelHandler::on_client_disconnect`] for disconnects after startup.
 #[cfg(unix)]
 pub async fn process_socket_unix<H>(unix_socket: UnixStream, handlers: H) -> Result<(), io::Error>
 where
     H: PgWireServerHandlers,
 {
-    let mut startup_timeout = pin!(sleep(Duration::from_millis(STARTUP_TIMEOUT_MILLIS)));
+    let startup_timeout = pin!(sleep(Duration::from_millis(STARTUP_TIMEOUT_MILLIS)));
 
     // Use a dummy socket address for Unix domain socket connections
     // This is consistent with how PostgreSQL handles Unix socket connections
@@ -726,14 +765,8 @@ where
 
     socket.set_state(PgWireConnectionState::AwaitingStartup);
 
-    process_socket_messages!(
-        socket,
-        startup_timeout,
-        handlers,
-        async { socket.next().await.and_then(Result::ok) },
-        std::future::ready(false)
-    );
-    Ok(())
+    let extended_query_handler = handlers.extended_query_handler();
+    process_socket_messages(socket, startup_timeout, &handlers, extended_query_handler).await
 }
 
 /// Process a TCP client connection with optional TLS negotiation.
@@ -743,8 +776,6 @@ where
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
 /// See [`CancelHandler::on_client_disconnect`] for disconnects after startup.
-/// Buffered frontend input defers disconnect detection until the buffer is empty.
-/// A dedicated cancel request runs to completion.
 pub async fn process_socket<H>(
     tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
@@ -773,21 +804,8 @@ where
         return Ok(());
     };
 
-    let parts = socket.into_parts();
-    let (mut reader, writer) = tokio::io::split(parts.io);
-    let mut read_buffer = parts.read_buf;
-    let mut write_parts = FramedParts::new(writer, parts.codec);
-    write_parts.write_buf = parts.write_buf;
-    let mut socket = Framed::from_parts(write_parts);
-
-    process_socket_messages!(
-        socket,
-        startup_timeout,
-        handlers,
-        next_frontend_message(&mut reader, socket.codec_mut(), &mut read_buffer),
-        probe_disconnect(&mut reader, &mut read_buffer)
-    );
-    Ok(())
+    let extended_query_handler = handlers.extended_query_handler();
+    process_socket_messages(socket, startup_timeout, &handlers, extended_query_handler).await
 }
 
 #[cfg(test)]
@@ -798,13 +816,13 @@ mod disconnect_tests {
     #[tokio::test]
     async fn ready_disconnect_starts_dispatch_before_callback() {
         let step = std::cell::Cell::new(0);
-        let should_close = dispatch_until_disconnect(
+        let (result, disconnected) = dispatch_until_disconnect(
             async {
                 step.set(1);
                 tokio::task::yield_now().await;
                 assert_eq!(step.get(), 2, "callback did not run during the dispatch");
                 step.set(3);
-                Ok(false)
+                "dispatched"
             },
             std::future::ready(true),
             || async {
@@ -812,10 +830,10 @@ mod disconnect_tests {
                 step.set(2);
             },
         )
-        .await
-        .unwrap();
+        .await;
 
-        assert!(should_close);
+        assert_eq!(result, "dispatched");
+        assert!(disconnected);
         assert_eq!(step.get(), 3);
     }
 
