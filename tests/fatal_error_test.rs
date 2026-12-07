@@ -2,7 +2,7 @@
 
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use tokio::time::{sleep, timeout};
 use pgwire::api::auth::StartupHandler;
 use pgwire::api::cancel::CancelHandler;
 use pgwire::api::query::SimpleQueryHandler;
-use pgwire::api::results::{QueryResponse, Response};
+use pgwire::api::results::{QueryResponse, Response, Tag};
 use pgwire::api::{ClientInfo, PgWireServerHandlers};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL};
 use pgwire::messages::cancel::CancelRequest;
@@ -125,6 +125,14 @@ async fn read_message(client: &mut TcpStream) -> u8 {
     let mut body = vec![0; len - 4];
     client.read_exact(&mut body).await.unwrap();
     tag
+}
+
+async fn wait_for_startup(client: &mut TcpStream) {
+    timeout(Duration::from_secs(5), async {
+        while read_message(client).await != b'Z' {}
+    })
+    .await
+    .expect("the server did not finish startup");
 }
 
 async fn assert_server_ends(server: JoinHandle<std::io::Result<()>>) {
@@ -264,7 +272,11 @@ impl SimpleQueryHandler for CancelAwareProcessor {
 
 #[async_trait]
 impl CancelHandler for CancelAwareProcessor {
-    async fn on_cancel_request(&self, request: CancelRequest) {
+    async fn on_cancel_request(&self, _: CancelRequest) {
+        panic!("a disconnect was reported as a CancelRequest");
+    }
+
+    async fn on_client_disconnect(&self, request: CancelRequest) {
         let (pid, key) = self.0.backend_key.get().unwrap();
         assert_eq!(request.pid, *pid);
         assert!(request.secret_key.eq_value(key));
@@ -288,11 +300,7 @@ impl PgWireServerHandlers for CancelAwareProcessor {
 async fn client_write_shutdown_lets_dispatch_finish_after_cancellation() {
     let processor = CancelAwareProcessor::default();
     let (mut client, server) = connect(processor.clone()).await;
-    timeout(Duration::from_secs(5), async {
-        while read_message(&mut client).await != b'Z' {}
-    })
-    .await
-    .expect("the server did not finish startup");
+    wait_for_startup(&mut client).await;
     send(&mut client, &Query::new("SELECT 1".to_owned())).await;
     timeout(
         Duration::from_secs(5),
@@ -309,4 +317,50 @@ async fn client_write_shutdown_lets_dispatch_finish_after_cancellation() {
     .await
     .expect("dispatch did not finish sending the cancellation response");
     assert_server_ends(server).await;
+}
+
+/// Records queries; "SELECT 1" blocks until released.
+#[derive(Clone, Default)]
+struct PipelineProcessor {
+    release_first_query: Arc<Notify>,
+    queries: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl SimpleQueryHandler for PipelineProcessor {
+    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        self.queries.lock().unwrap().push(query.to_owned());
+        if query == "SELECT 1" {
+            self.release_first_query.notified().await;
+        }
+        Ok(vec![Response::Execution(Tag::new("SELECT"))])
+    }
+}
+
+impl PgWireServerHandlers for PipelineProcessor {
+    fn simple_query_handler(&self) -> Arc<impl SimpleQueryHandler> {
+        Arc::new(self.clone())
+    }
+}
+
+#[tokio::test]
+async fn query_pipelined_before_write_shutdown_still_runs() {
+    let processor = PipelineProcessor::default();
+    let (mut client, server) = connect(processor.clone()).await;
+    wait_for_startup(&mut client).await;
+    send(&mut client, &Query::new("SELECT 1".to_owned())).await;
+    send(&mut client, &Query::new("SELECT 2".to_owned())).await;
+    client.shutdown().await.unwrap();
+    // The server reads "SELECT 2" while "SELECT 1" runs, so its EOF is
+    // readable as soon as "SELECT 2" is decoded.
+    sleep(Duration::from_millis(25)).await;
+    processor.release_first_query.notify_one();
+
+    assert_server_ends(server).await;
+    assert_eq!(*processor.queries.lock().unwrap(), ["SELECT 1", "SELECT 2"]);
 }

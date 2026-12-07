@@ -601,33 +601,28 @@ async fn probe_disconnect(reader: &mut (impl AsyncRead + Unpin), buffer: &mut By
 }
 
 /// Dispatches a message until it completes or the client disconnects.
-/// The cancellation callback and any started dispatch finish before the session closes.
-async fn dispatch_until_disconnect(
+/// On disconnect, the dispatch and the disconnect callback both finish before the session closes.
+async fn dispatch_until_disconnect<F>(
     dispatch_message: impl Future<Output = io::Result<bool>>,
     probe_is_disconnected: impl Future<Output = bool>,
-    cancel_callback: impl Future<Output = ()>,
-) -> io::Result<bool> {
+    disconnect_callback: impl FnOnce() -> F,
+) -> io::Result<bool>
+where
+    F: Future<Output = ()>,
+{
     let mut dispatch_message = pin!(dispatch_message);
-    let mut started = false;
+    // Polling the dispatch first starts every decoded message, even one whose
+    // EOF is already readable, before the callback can cancel it.
     select! {
         biased;
+        result = dispatch_message.as_mut() => return result,
         true = probe_is_disconnected => {}
-        result = async {
-            started = true;
-            dispatch_message.as_mut().await
-        } => return result,
     }
-
-    if started {
-        let _ = join!(
-            biased;
-            cancel_callback,
-            dispatch_message
-        );
-    } else {
-        // An EOF can arrive before the first poll. Only resume work that started.
-        cancel_callback.await;
-    }
+    let _ = join!(
+        biased;
+        disconnect_callback(),
+        dispatch_message
+    );
     Ok(true)
 }
 
@@ -701,8 +696,11 @@ macro_rules! process_socket_messages {
                     break;
                 }
             } else {
-                let cancel = cancel_handler.on_cancel_request(CancelRequest::new(pid, secret_key));
-                if dispatch_until_disconnect(dispatch, $probe, cancel).await? {
+                if dispatch_until_disconnect(dispatch, $probe, || {
+                    cancel_handler.on_client_disconnect(CancelRequest::new(pid, secret_key))
+                })
+                .await?
+                {
                     break;
                 }
             }
@@ -745,9 +743,8 @@ where
 /// Accepts a [`TcpStream`] or a [`ProxiedTcpStream`], whose header becomes
 /// [`ClientInfo::socket_addr`].
 ///
-/// A read error or EOF, including a write-half shutdown, can cancel in-flight
-/// message processing and end the session. After startup, the server calls the
-/// session's cancel handler and waits for any started dispatch to finish.
+/// A read error or EOF, including a write-half shutdown, ends the session.
+/// See [`CancelHandler::on_client_disconnect`] for disconnects after startup.
 /// Buffered frontend input defers disconnect detection until the buffer is empty.
 /// A dedicated cancel request runs to completion.
 pub async fn process_socket<H>(
@@ -801,18 +798,27 @@ mod disconnect_tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     #[tokio::test]
-    async fn ready_disconnect_does_not_start_dispatch() {
-        let mut canceled = false;
+    async fn ready_disconnect_starts_dispatch_before_callback() {
+        let step = std::cell::Cell::new(0);
         let should_close = dispatch_until_disconnect(
-            async { panic!("dispatch started after disconnect") },
+            async {
+                step.set(1);
+                tokio::task::yield_now().await;
+                assert_eq!(step.get(), 2, "callback did not run during the dispatch");
+                step.set(3);
+                Ok(false)
+            },
             std::future::ready(true),
-            async { canceled = true },
+            || async {
+                assert_eq!(step.get(), 1, "callback ran before the dispatch started");
+                step.set(2);
+            },
         )
         .await
         .unwrap();
 
         assert!(should_close);
-        assert!(canceled);
+        assert_eq!(step.get(), 3);
     }
 
     #[tokio::test]

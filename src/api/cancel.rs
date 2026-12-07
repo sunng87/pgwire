@@ -8,9 +8,19 @@ use crate::messages::cancel::CancelRequest;
 /// Handler for Cancel Request
 #[async_trait]
 pub trait CancelHandler: Send + Sync {
-    /// Called for a cancel request or when a TCP client disconnects during
-    /// message processing after startup.
+    /// Called when a client sends a cancel request.
     async fn on_cancel_request(&self, cancel_request: CancelRequest);
+
+    /// Called when a TCP client disconnects while one of its messages is being
+    /// processed after startup. `cancel_request` carries the session's backend key.
+    ///
+    /// The message processing has already started and runs concurrently with
+    /// this callback. The session closes once both complete.
+    ///
+    /// Defaults to [`Self::on_cancel_request`].
+    async fn on_client_disconnect(&self, cancel_request: CancelRequest) {
+        self.on_cancel_request(cancel_request).await;
+    }
 }
 
 /// Default cancel handler that delegates to the connection manager.
