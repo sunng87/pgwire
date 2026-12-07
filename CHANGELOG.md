@@ -18,6 +18,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `PgWireError::ProxyProtocolError(ProxyProtocolErrorReason)`; IPv4-mapped
   IPv6 addresses are treated as IPv4, in headers and in `trusted_networks`.
   [#503]
+- Server: detect TCP client disconnects (EOF or read error, including a
+  write-half shutdown) while a message is being processed after startup, and
+  notify the new `CancelHandler::on_client_disconnect`. [#496]
+- `DefaultCancelHandler::cancel_on_disconnect` makes the default handler cancel
+  the running query when the client disconnects. It is disabled by default. [#496]
 
 ### Changed
 
@@ -26,6 +31,15 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `TcpStream` converts into a `ProxiedTcpStream` without a header. [#503]
 - `PgWireError` has a new variant, `ProxyProtocolError`. Exhaustive matches on
   it need a wildcard arm. [#503]
+- **Breaking:** `CancelHandler` has a new required method,
+  `on_client_disconnect`. Implement it as a no-op to keep the previous
+  behavior, or delegate to `on_cancel_request` to cancel queries of
+  disconnected clients. [#496]
+
+### Fixed
+
+- `DefaultClient::client_certificates` now returns the TLS client certificate
+  chain captured during negotiation instead of always returning `None`. [#496]
 
 ## [0.43.0] - 2026-12-05
 

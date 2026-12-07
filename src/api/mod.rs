@@ -639,6 +639,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::cancel::CancelHandler;
+    use crate::messages::cancel::CancelRequest;
     use std::sync::RwLock;
 
     #[test]
@@ -706,6 +708,32 @@ mod tests {
         }
 
         assert!(!manager.cancel(42, &key).await);
+    }
+
+    async fn default_cancel_handler_disconnect_cancels_query(cancel_on_disconnect: bool) -> bool {
+        let manager = Arc::new(ConnectionManager::new());
+        let key = SecretKey::I32(7);
+        let (handle, _guard) = manager.register(1, key.clone());
+        let mut handler = cancel::DefaultCancelHandler::new(manager);
+        if cancel_on_disconnect {
+            handler = handler.cancel_on_disconnect();
+        }
+
+        let mut rx = handle.start_query().await;
+        handler
+            .on_client_disconnect(CancelRequest::new(1, key))
+            .await;
+        rx.try_recv() == Ok(Some(()))
+    }
+
+    #[tokio::test]
+    async fn default_cancel_handler_ignores_client_disconnect() {
+        assert!(!default_cancel_handler_disconnect_cancels_query(false).await);
+    }
+
+    #[tokio::test]
+    async fn default_cancel_handler_cancels_on_client_disconnect_when_enabled() {
+        assert!(default_cancel_handler_disconnect_cancels_query(true).await);
     }
 
     #[tokio::test]

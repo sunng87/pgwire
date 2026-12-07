@@ -206,6 +206,7 @@ async fn cancel_request_ends_connection_while_client_holds_socket() {
     assert_server_ends(server).await;
 }
 
+#[derive(Clone)]
 struct RecordingCancelHandler(Arc<AtomicBool>);
 
 #[async_trait]
@@ -215,11 +216,15 @@ impl CancelHandler for RecordingCancelHandler {
         sleep(Duration::from_millis(25)).await;
         self.0.store(true, Ordering::Relaxed);
     }
+
+    async fn on_client_disconnect(&self, _: CancelRequest) {
+        panic!("a CancelRequest was reported as a disconnect");
+    }
 }
 
 impl PgWireServerHandlers for RecordingCancelHandler {
     fn cancel_handler(&self) -> Arc<impl CancelHandler> {
-        Arc::new(Self(self.0.clone()))
+        Arc::new(self.clone())
     }
 }
 

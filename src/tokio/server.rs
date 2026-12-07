@@ -691,18 +691,16 @@ macro_rules! process_socket_messages {
                 }
                 Ok(false)
             };
-            if starting_up {
-                if dispatch.await? || is_cancel_request {
-                    break;
-                }
+            let close = if starting_up {
+                dispatch.await? || is_cancel_request
             } else {
-                if dispatch_until_disconnect(dispatch, $probe, || {
+                dispatch_until_disconnect(dispatch, $probe, || {
                     cancel_handler.on_client_disconnect(CancelRequest::new(pid, secret_key))
                 })
                 .await?
-                {
-                    break;
-                }
+            };
+            if close {
+                break;
             }
         }
     }};
