@@ -16,8 +16,7 @@ pub use server::process_socket_unix;
 /// stream type it hands out.
 #[cfg(feature = "server-api")]
 pub use server::{
-    DEFAULT_HEADER_TIMEOUT, ProxiedTcpStream, ProxyProtocolConfig, ProxyProtocolError,
-    ensure_proxy_protocol,
+    DEFAULT_HEADER_TIMEOUT, ProxiedTcpStream, ProxyProtocolConfig, ensure_proxy_protocol,
 };
 
 /// Re-export of `tokio_rustls` crate for TLS support.

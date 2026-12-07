@@ -14,7 +14,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   proxy prepends to a connection, from configured trusted networks only, and
   the client address it carries becomes `ClientInfo::socket_addr()`. The new
   `ClientInfo::proxy_header` and `ClientInfo::proxy_socket_addr` expose the
-  rest of the header and the proxy's address. [#503]
+  rest of the header and the proxy's address. Rejections are reported as
+  `PgWireError::ProxyProtocolError(ProxyProtocolErrorReason)`. [#503]
 
 ### Changed
 

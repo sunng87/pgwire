@@ -32,6 +32,7 @@ use tokio::net::TcpStream;
 
 use crate::api::DefaultClient;
 use crate::api::proxy::{ProxyCommand, ProxyHeader, ProxyTlv, ProxyVersion};
+use crate::error::{PgWireResult, ProxyProtocolErrorReason};
 
 /// Default value of [`ProxyProtocolConfig::header_timeout`].
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,39 +91,6 @@ impl ProxyProtocolConfig {
         self.trusted_networks
             .iter()
             .any(|network| network.contains(&ip))
-    }
-}
-
-/// Why a connection was rejected on a PROXY protocol listener. Nothing is sent
-/// to the client; the socket is dropped.
-#[derive(Debug, thiserror::Error)]
-pub enum ProxyProtocolError {
-    /// The peer is not in `trusted_networks`.
-    #[error(
-        "PROXY protocol connection rejected from untrusted address {0}: add it to \
-         `trusted_networks` if it is a trusted proxy"
-    )]
-    UntrustedAddress(SocketAddr),
-    /// The header is missing, malformed or not strictly conformant.
-    #[error("invalid PROXY protocol header: {0}")]
-    InvalidHeader(String),
-    /// No complete header arrived within `header_timeout`.
-    #[error("timed out waiting for a complete PROXY protocol header")]
-    Timeout,
-    /// Socket error, or EOF before a complete header.
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
-
-impl From<ProxyProtocolError> for io::Error {
-    fn from(error: ProxyProtocolError) -> Self {
-        match error {
-            ProxyProtocolError::UntrustedAddress(_) => {
-                io::Error::new(io::ErrorKind::PermissionDenied, error)
-            }
-            ProxyProtocolError::Io(source) => source,
-            error => io::Error::new(io::ErrorKind::InvalidData, error),
-        }
     }
 }
 
@@ -212,30 +180,36 @@ impl ProxiedTcpStream {
 /// Must be the first thing done with an accepted socket: the header precedes
 /// the TLS handshake and the PostgreSQL protocol. Only header bytes are
 /// consumed, so whatever the proxy pipelined behind them stays in the socket.
-/// Nothing is sent to the client on failure.
+/// Nothing is sent to the client on failure; every error is a
+/// [`PgWireError::ProxyProtocolError`](crate::error::PgWireError::ProxyProtocolError).
 pub async fn ensure_proxy_protocol(
     mut socket: TcpStream,
     config: &ProxyProtocolConfig,
-) -> Result<ProxiedTcpStream, ProxyProtocolError> {
-    let peer = socket.peer_addr()?;
-    if !config.is_trusted(peer) {
-        return Err(ProxyProtocolError::UntrustedAddress(peer));
-    }
-
-    let header = tokio::time::timeout(config.header_timeout, read_header(&mut socket))
-        .await
-        .map_err(|_| ProxyProtocolError::Timeout)??;
-
+) -> PgWireResult<ProxiedTcpStream> {
+    let header = check_peer_and_read_header(&mut socket, config).await?;
     Ok(ProxiedTcpStream {
         stream: socket,
         proxy: Some(header),
     })
 }
 
+async fn check_peer_and_read_header(
+    socket: &mut TcpStream,
+    config: &ProxyProtocolConfig,
+) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
+    let peer = socket.peer_addr()?;
+    if !config.is_trusted(peer) {
+        return Err(ProxyProtocolErrorReason::UntrustedAddress(peer));
+    }
+    tokio::time::timeout(config.header_timeout, read_header(socket))
+        .await
+        .map_err(|_| ProxyProtocolErrorReason::Timeout)?
+}
+
 /// Peeks until a complete header has been seen, then consumes exactly the
 /// header. Bytes are only consumed once known to be part of the header, which
 /// leaves pipelined bytes in the socket and makes the next peek wait for more.
-async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtocolError> {
+async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     // Header bytes seen so far; the first `consumed` have been read from the socket.
     let mut header = Vec::with_capacity(MAX_V1_HEADER_LENGTH);
     let mut consumed = 0;
@@ -280,7 +254,7 @@ enum HeaderProgress {
 }
 
 /// Whether `buf` holds a complete header, needs more bytes, or cannot be one.
-fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolError> {
+fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolErrorReason> {
     if buf.starts_with(&V2_SIGNATURE) {
         if buf.len() < V2_MIN_LENGTH {
             return Ok(HeaderProgress::Incomplete(V2_MIN_LENGTH));
@@ -337,12 +311,12 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|window| window == b"\r\n")
 }
 
-fn invalid(reason: impl Into<String>) -> ProxyProtocolError {
-    ProxyProtocolError::InvalidHeader(reason.into())
+fn invalid(reason: impl Into<String>) -> ProxyProtocolErrorReason {
+    ProxyProtocolErrorReason::InvalidHeader(reason.into())
 }
 
 /// Parses a complete header.
-fn parse_header(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
+fn parse_header(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     if buf.starts_with(&V2_SIGNATURE) {
         parse_v2(buf)
     } else if buf.starts_with(&V1_SIGNATURE) {
@@ -353,7 +327,7 @@ fn parse_header(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
 }
 
 /// Parses a complete version 1 line, CRLF included.
-fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
+fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     if !buf.ends_with(b"\r\n") {
         return Err(invalid("missing CRLF"));
     }
@@ -393,7 +367,7 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
 }
 
 /// Parses a complete version 2 header.
-fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
+fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     let header = v2::Header::try_from(buf).map_err(|error| invalid(error.to_string()))?;
     // `ppp` accepts datagram headers.
     if header.protocol == v2::Protocol::Datagram {
@@ -511,6 +485,7 @@ mod tests {
     use crate::api::store::PortalStore;
     use crate::api::{ClientInfo, ClientPortalStore, PgWireServerHandlers, Type};
     use crate::error::PgWireResult;
+    use crate::error::{PgWireError, ProxyProtocolErrorReason};
 
     use super::super::process_socket;
 
@@ -571,7 +546,7 @@ mod tests {
     }
 
     /// Asserts that `input` is rejected by `inspect` or `parse_header`.
-    fn assert_rejected(input: &[u8]) -> ProxyProtocolError {
+    fn assert_rejected(input: &[u8]) -> ProxyProtocolErrorReason {
         match inspect(input) {
             Err(error) => error,
             Ok(HeaderProgress::Complete(length)) => match parse_header(&input[..length]) {
@@ -579,6 +554,15 @@ mod tests {
                 Ok(header) => panic!("expected rejection, got {header:?}"),
             },
             Ok(HeaderProgress::Incomplete(_)) => panic!("expected rejection, got Incomplete"),
+        }
+    }
+
+    /// Unwraps the reason from a rejected `ensure_proxy_protocol` handshake.
+    fn rejection<T>(result: Result<T, PgWireError>) -> ProxyProtocolErrorReason {
+        match result {
+            Err(PgWireError::ProxyProtocolError(reason)) => reason,
+            Err(other) => panic!("expected a PROXY protocol rejection, got {other:?}"),
+            Ok(_) => panic!("expected a PROXY protocol rejection, got Ok"),
         }
     }
 
@@ -664,7 +648,7 @@ mod tests {
         ] {
             let error = assert_rejected(input);
             assert!(
-                matches!(error, ProxyProtocolError::InvalidHeader(_)),
+                matches!(error, ProxyProtocolErrorReason::InvalidHeader(_)),
                 "{input:?}: {error:?}"
             );
         }
@@ -676,7 +660,7 @@ mod tests {
         ] {
             let error = assert_rejected(&v2_header(ver_cmd, fam, &body));
             assert!(
-                matches!(error, ProxyProtocolError::InvalidHeader(ref reason) if reason.contains("datagram")),
+                matches!(error, ProxyProtocolErrorReason::InvalidHeader(ref reason) if reason.contains("datagram")),
                 "{error:?}"
             );
         }
@@ -686,7 +670,7 @@ mod tests {
         body.extend([0x01, 0x00, 0x05, b'x']);
         assert!(matches!(
             assert_rejected(&v2_header(0x21, 0x11, &body)),
-            ProxyProtocolError::InvalidHeader(_)
+            ProxyProtocolErrorReason::InvalidHeader(_)
         ));
     }
 
@@ -727,7 +711,7 @@ mod tests {
         longest.resize(107, b'x');
         assert!(matches!(
             inspect(&longest),
-            Err(ProxyProtocolError::InvalidHeader(_))
+            Err(ProxyProtocolErrorReason::InvalidHeader(_))
         ));
 
         // Not a header: rejected as soon as seen.
@@ -739,7 +723,10 @@ mod tests {
             b"\x00\x00\x00\x08\x04\xd2\x16\x2f",
         ] {
             assert!(
-                matches!(inspect(garbage), Err(ProxyProtocolError::InvalidHeader(_))),
+                matches!(
+                    inspect(garbage),
+                    Err(ProxyProtocolErrorReason::InvalidHeader(_))
+                ),
                 "{garbage:?}"
             );
         }
@@ -787,7 +774,7 @@ mod tests {
         config: ProxyProtocolConfig,
     ) -> (
         SocketAddr,
-        JoinHandle<Result<(ProxyHeader, Vec<u8>), ProxyProtocolError>>,
+        JoinHandle<Result<(ProxyHeader, Vec<u8>), PgWireError>>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -903,8 +890,8 @@ mod tests {
             .unwrap();
         assert_closed_without_reply(&mut client).await;
         assert!(matches!(
-            server.await.unwrap(),
-            Err(ProxyProtocolError::UntrustedAddress(untrusted)) if untrusted.ip() == peer.ip()
+            rejection(server.await.unwrap()),
+            ProxyProtocolErrorReason::UntrustedAddress(untrusted) if untrusted.ip() == peer.ip()
         ));
     }
 
@@ -919,8 +906,8 @@ mod tests {
             .unwrap();
         assert_closed_without_reply(&mut client).await;
         assert!(matches!(
-            server.await.unwrap(),
-            Err(ProxyProtocolError::InvalidHeader(_))
+            rejection(server.await.unwrap()),
+            ProxyProtocolErrorReason::InvalidHeader(_)
         ));
 
         // ...and a PostgreSQL client that bypassed the proxy.
@@ -929,8 +916,8 @@ mod tests {
         client.write_all(STARTUP_BYTES).await.unwrap();
         assert_closed_without_reply(&mut client).await;
         assert!(matches!(
-            server.await.unwrap(),
-            Err(ProxyProtocolError::InvalidHeader(_))
+            rejection(server.await.unwrap()),
+            ProxyProtocolErrorReason::InvalidHeader(_)
         ));
 
         // A version 1 binary header is rejected without waiting for its body.
@@ -940,8 +927,8 @@ mod tests {
         input.extend_from_slice(&[0x11, 0x11, 0xff, 0xff]);
         client.write_all(&input).await.unwrap();
         assert_closed_without_reply(&mut client).await;
-        match server.await.unwrap() {
-            Err(ProxyProtocolError::InvalidHeader(reason)) => {
+        match rejection(server.await.unwrap()) {
+            ProxyProtocolErrorReason::InvalidHeader(reason) => {
                 assert!(reason.contains("version"), "{reason}")
             }
             other => panic!("expected InvalidHeader, got {other:?}"),
@@ -957,8 +944,8 @@ mod tests {
 
         let started = std::time::Instant::now();
         assert!(matches!(
-            server.await.unwrap(),
-            Err(ProxyProtocolError::Timeout)
+            rejection(server.await.unwrap()),
+            ProxyProtocolErrorReason::Timeout
         ));
         assert!(started.elapsed() >= Duration::from_millis(100));
         assert_closed_without_reply(&mut client).await;
@@ -971,8 +958,8 @@ mod tests {
         client.write_all(b"PROXY TCP4 10.10.10.10").await.unwrap();
         client.shutdown().await.unwrap();
 
-        match server.await.unwrap() {
-            Err(ProxyProtocolError::Io(error)) => {
+        match rejection(server.await.unwrap()) {
+            ProxyProtocolErrorReason::Io(error) => {
                 assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof)
             }
             other => panic!("expected UnexpectedEof, got {other:?}"),

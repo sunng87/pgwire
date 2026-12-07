@@ -33,8 +33,7 @@ use crate::messages::{
 
 mod proxy;
 pub use proxy::{
-    DEFAULT_HEADER_TIMEOUT, ProxiedTcpStream, ProxyProtocolConfig, ProxyProtocolError,
-    ensure_proxy_protocol,
+    DEFAULT_HEADER_TIMEOUT, ProxiedTcpStream, ProxyProtocolConfig, ensure_proxy_protocol,
 };
 
 /// startup timeout
