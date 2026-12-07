@@ -31,6 +31,12 @@ use crate::messages::{
     SslNegotiationMetaMessage,
 };
 
+mod proxy;
+pub use proxy::{
+    DEFAULT_HEADER_TIMEOUT, ProxiedTcpStream, ProxyProtocolConfig, ProxyProtocolError,
+    ensure_proxy_protocol,
+};
+
 /// startup timeout
 const STARTUP_TIMEOUT_MILLIS: u64 = 60_000;
 
@@ -159,6 +165,14 @@ impl<T: 'static, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
             }
             _ => None,
         }
+    }
+
+    fn proxy_header(&self) -> Option<&crate::api::proxy::ProxyHeader> {
+        self.codec().client_info.proxy_header()
+    }
+
+    fn proxy_socket_addr(&self) -> Option<std::net::SocketAddr> {
+        self.codec().client_info.proxy_socket_addr()
     }
 }
 
@@ -499,16 +513,19 @@ impl AsyncWrite for MaybeTls {
 
 /// Negotiate TLS with the given client stream.
 ///
-/// Returns `Ok(None)` if the client sent a direct TLS negotiation but
+/// Accepts a plain [`TcpStream`] or a [`ProxiedTcpStream`] from
+/// [`ensure_proxy_protocol`], whose header becomes the connection's client
+/// address. Returns `Ok(None)` if the client sent a direct TLS negotiation but
 /// `tls_acceptor` was `None`.
 pub async fn negotiate_tls<S>(
-    tcp_socket: TcpStream,
+    tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
 ) -> io::Result<Option<Framed<MaybeTls, PgWireMessageServerCodec<S>>>> {
+    let (tcp_socket, proxy) = tcp_socket.into().into_inner();
     let addr = tcp_socket.peer_addr()?;
     tcp_socket.set_nodelay(true)?;
 
-    let client_info = DefaultClient::new(addr, false);
+    let client_info = proxy::client_info_with_proxy(addr, false, proxy.as_ref());
     let mut tcp_socket = Framed::new(tcp_socket, PgWireMessageServerCodec::new(client_info));
 
     // this function will process postgres ssl negotiation and consume the first
@@ -546,7 +563,7 @@ pub async fn negotiate_tls<S>(
         }
 
         // mention the use of ssl
-        let mut client_info = DefaultClient::new(addr, true);
+        let mut client_info = proxy::client_info_with_proxy(addr, true, proxy.as_ref());
 
         let ssl_socket = Box::new(tls_acceptor.accept(old_parts.io).await?);
 
@@ -677,8 +694,12 @@ where
 }
 
 /// Process a TCP client connection with optional TLS negotiation.
+///
+/// Accepts a plain [`TcpStream`] as before, or a [`ProxiedTcpStream`] handed
+/// out by [`ensure_proxy_protocol`], in which case [`ClientInfo::socket_addr`]
+/// reports the client address from the PROXY header.
 pub async fn process_socket<H>(
-    tcp_socket: TcpStream,
+    tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
     handlers: H,
 ) -> Result<(), io::Error>
@@ -711,7 +732,7 @@ where
 }
 
 #[cfg(all(test, any(feature = "_ring", feature = "_aws-lc-rs")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs::File;
     use std::io::{Error as IOError, ErrorKind};
@@ -736,7 +757,7 @@ mod tests {
     /// `Ring` secure-random/key-provider types and `SUPPORTED_SIG_ALGS` are
     /// private), so there is nothing to migrate to: the deprecation is suppressed
     /// deliberately rather than obeyed.
-    fn install_test_crypto_provider() {
+    pub(crate) fn install_test_crypto_provider() {
         #[cfg(feature = "_aws-lc-rs")]
         let _ = CryptoProvider::install_default(
             tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
@@ -747,7 +768,7 @@ mod tests {
             CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
     }
 
-    fn load_test_server_config() -> Result<rustls::ServerConfig, IOError> {
+    pub(crate) fn load_test_server_config() -> Result<rustls::ServerConfig, IOError> {
         use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
         let certs = CertificateDer::pem_reader_iter(File::open("examples/ssl/server.crt")?)
@@ -765,7 +786,7 @@ mod tests {
         Ok(cfg)
     }
 
-    fn make_test_client_connector() -> Result<TlsConnector, IOError> {
+    pub(crate) fn make_test_client_connector() -> Result<TlsConnector, IOError> {
         // For this unit test we are only validating SNI plumbing, not cert validation.
         // Use a custom verifier that accepts any certificate.
         #[derive(Debug)]

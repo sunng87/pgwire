@@ -5,6 +5,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Support the HAProxy PROXY protocol (versions 1 and 2) on the server side.
+  `ensure_proxy_protocol` reads and strictly validates the header a trusted
+  proxy prepends to a connection, from configured trusted networks only, and
+  the client address it carries becomes `ClientInfo::socket_addr()`. The new
+  `ClientInfo::proxy_header` and `ClientInfo::proxy_socket_addr` expose the
+  rest of the header and the proxy's address. [#503]
+
+### Changed
+
+- `process_socket` and `negotiate_tls` take `impl Into<ProxiedTcpStream>`
+  instead of `TcpStream`. Existing call sites compile unchanged: a plain
+  `TcpStream` converts into a `ProxiedTcpStream` without a header. [#503]
+
 ## [0.43.0] - 2026-12-05
 
 ### Added

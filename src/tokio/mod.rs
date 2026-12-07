@@ -12,6 +12,14 @@ pub use server::process_socket;
 #[cfg(all(feature = "server-api", unix))]
 pub use server::process_socket_unix;
 
+/// Re-export of the PROXY protocol entrypoint, its configuration and the
+/// stream type it hands out.
+#[cfg(feature = "server-api")]
+pub use server::{
+    DEFAULT_HEADER_TIMEOUT, ProxiedTcpStream, ProxyProtocolConfig, ProxyProtocolError,
+    ensure_proxy_protocol,
+};
+
 /// Re-export of `tokio_rustls` crate for TLS support.
 #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 pub use tokio_rustls;

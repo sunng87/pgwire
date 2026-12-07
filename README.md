@@ -29,6 +29,7 @@ this library.
   - [ ] Streaming replication protocol
   - [ ] Logical streaming replication protocol message
 - [x] Backend TCP/TLS server on Tokio
+  - [x] HAProxy PROXY protocol (v1 and v2) via `ensure_proxy_protocol`
 - [ ] Frontend TCP/TLS client on Tokio
 - Frontend-Backend interaction over TCP
   - [x] SSL Request and Response
