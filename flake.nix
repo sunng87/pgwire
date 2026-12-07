@@ -49,6 +49,7 @@
             gnuplot ## for cargo bench
             pythonEnv
             postgresql_18.out
+            haproxy
 
             babashka
             nodejs_24
