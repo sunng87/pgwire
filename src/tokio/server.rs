@@ -513,10 +513,8 @@ impl AsyncWrite for MaybeTls {
 
 /// Negotiate TLS with the given client stream.
 ///
-/// Accepts a plain [`TcpStream`] or a [`ProxiedTcpStream`] from
-/// [`ensure_proxy_protocol`], whose header becomes the connection's client
-/// address. Returns `Ok(None)` if the client sent a direct TLS negotiation but
-/// `tls_acceptor` was `None`.
+/// Accepts a [`TcpStream`] or a [`ProxiedTcpStream`]. Returns `Ok(None)` if the
+/// client sent a direct TLS negotiation but `tls_acceptor` was `None`.
 pub async fn negotiate_tls<S>(
     tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
@@ -695,9 +693,8 @@ where
 
 /// Process a TCP client connection with optional TLS negotiation.
 ///
-/// Accepts a plain [`TcpStream`] as before, or a [`ProxiedTcpStream`] handed
-/// out by [`ensure_proxy_protocol`], in which case [`ClientInfo::socket_addr`]
-/// reports the client address from the PROXY header.
+/// Accepts a [`TcpStream`] or a [`ProxiedTcpStream`], whose header becomes
+/// [`ClientInfo::socket_addr`].
 pub async fn process_socket<H>(
     tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,

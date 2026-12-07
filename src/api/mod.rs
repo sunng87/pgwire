@@ -178,20 +178,14 @@ pub trait ClientInfo {
     #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
     fn client_certificates<'a>(&self) -> Option<&[CertificateDer<'a>]>;
 
-    /// Returns the PROXY protocol header received from a trusted proxy, if the
-    /// connection was accepted through `pgwire::tokio::ensure_proxy_protocol`.
-    ///
-    /// [`ClientInfo::socket_addr`] already reports the client address advertised
-    /// in the header. The header itself provides the version, the original
-    /// destination and version 2 TLVs (such as the client's TLS server name).
+    /// The PROXY protocol header, if the connection was accepted through
+    /// `pgwire::tokio::ensure_proxy_protocol`.
     fn proxy_header(&self) -> Option<&ProxyHeader> {
         None
     }
 
-    /// Returns the address of the proxy, i.e. the TCP peer, for connections
-    /// received through the PROXY protocol. It is `Some` even when the header
-    /// carries no client address (`LOCAL`, `UNKNOWN`), so it also tells a
-    /// proxied connection apart from a direct one.
+    /// The proxy's address (the TCP peer) for PROXY protocol connections;
+    /// `Some` even when the header carries no client address.
     fn proxy_socket_addr(&self) -> Option<SocketAddr> {
         None
     }

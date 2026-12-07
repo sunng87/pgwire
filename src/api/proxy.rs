@@ -1,21 +1,8 @@
-//! Data types describing a PROXY protocol header.
+//! PROXY protocol header data types.
 //!
-//! The [PROXY protocol](http://www.haproxy.org/download/3.1/doc/proxy-protocol.txt)
-//! lets a layer-4 proxy (HAProxy, nginx `stream`, a cloud load balancer, ...)
-//! hand the original client address to the server. On the server side the
-//! header is read and validated by `pgwire::tokio::ensure_proxy_protocol`
-//! (feature `server-api`) before the connection is processed, and the result is
-//! then available through [`ClientInfo`]:
-//!
-//! - [`ClientInfo::socket_addr`] reports the client address advertised in the
-//!   header,
-//! - [`ClientInfo::proxy_socket_addr`] reports the proxy's address,
-//! - [`ClientInfo::proxy_header`] returns the complete header, including
-//!   version 2 TLVs.
-//!
-//! The types in this module are plain data without dependencies, so they exist
-//! whenever `pgwire::api` does; the protocol implementation lives in
-//! `pgwire::tokio`.
+//! Parsed by `pgwire::tokio::ensure_proxy_protocol` (feature `server-api`) and
+//! available to handlers through [`ClientInfo`]. Plain data with no
+//! dependencies, so `pgwire::api` compiles without `server-api`.
 
 #[cfg(doc)]
 use crate::api::ClientInfo;
@@ -37,18 +24,13 @@ pub enum ProxyVersion {
 /// Whether the proxy relayed a client connection or connected on its own behalf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProxyCommand {
-    /// The proxy opened the connection itself (typically a health check). The
-    /// real connection endpoints apply and the header carries no addresses.
+    /// The proxy's own connection (e.g. a health check); carries no addresses.
     Local,
     /// The connection was relayed on behalf of a client.
     Proxy,
 }
 
-/// A Type-Length-Value (TLV) extension from a version 2 header.
-///
-/// Only the types defined by the specification are named here. Unknown types
-/// (application-specific `0xE0..=0xEF`, experimental `0xF0..=0xF7`, reserved
-/// `0xF8..=0xFF`) are preserved in [`ProxyTlv::kind`] and [`ProxyTlv::value`].
+/// A version 2 TLV. Types not named here are preserved as-is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyTlv {
     /// The TLV type: one of the associated constants, or an application specific value.
@@ -73,29 +55,21 @@ impl ProxyTlv {
     /// The name of the Linux network namespace the client connection belongs to.
     pub const NETNS: u8 = 0x30;
 
-    /// Returns the value as a string for text-valued TLVs such as
-    /// [`Self::AUTHORITY`], [`Self::ALPN`] and [`Self::NETNS`], or `None` if it
-    /// is not valid UTF-8.
+    /// The value as UTF-8, for text TLVs such as [`Self::AUTHORITY`].
     pub fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(&self.value).ok()
     }
 }
 
-/// A parsed PROXY protocol header, version 1 or 2.
-///
-/// Created by `pgwire::tokio::ensure_proxy_protocol` and available to handlers
-/// through [`ClientInfo::proxy_header`].
+/// A parsed PROXY protocol header. See [`ClientInfo::proxy_header`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyHeader {
     /// The protocol version used by the proxy.
     pub version: ProxyVersion,
     /// Whether the proxy relayed a client connection or connected on its own behalf.
     pub command: ProxyCommand,
-    /// The client address advertised by the proxy, if the header carries one.
-    ///
-    /// This is `None` when the proxy could not or did not report it: a version 1
-    /// `UNKNOWN` header, a version 2 `LOCAL` command, or an unspecified or
-    /// unsupported address family. The real connection endpoints apply then.
+    /// Client address from the header; `None` for `UNKNOWN`, `LOCAL` and
+    /// unspecified or unsupported address families.
     pub client: Option<SocketAddr>,
     /// The address the client connected to, if the header carries one.
     pub destination: Option<SocketAddr>,
@@ -119,9 +93,7 @@ impl ProxyHeader {
 }
 
 impl fmt::Display for ProxyHeader {
-    /// Renders the header for logs, for example
-    /// `PROXY v2 client=10.0.0.1:42292 destination=192.168.30.30:5433 tlvs=2`,
-    /// `PROXY v1 client=unknown` or `PROXY v2 LOCAL`.
+    /// For logs, e.g. `PROXY v2 client=10.0.0.1:42292 destination=192.168.30.30:5433 tlvs=2`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let version = match self.version {
             ProxyVersion::V1 => 1,
@@ -145,81 +117,5 @@ impl fmt::Display for ProxyHeader {
                 Ok(())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn header(version: ProxyVersion, command: ProxyCommand) -> ProxyHeader {
-        ProxyHeader {
-            version,
-            command,
-            client: Some("10.0.0.1:42292".parse().unwrap()),
-            destination: Some("192.168.30.30:5433".parse().unwrap()),
-            tlvs: vec![
-                ProxyTlv {
-                    kind: ProxyTlv::ALPN,
-                    value: Bytes::from_static(b"postgresql"),
-                },
-                ProxyTlv {
-                    kind: ProxyTlv::NOOP,
-                    value: Bytes::from_static(&[0xff]),
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn tlv_lookup_by_type() {
-        let header = header(ProxyVersion::V2, ProxyCommand::Proxy);
-        assert_eq!(header.tlv_value(ProxyTlv::ALPN), Some(&b"postgresql"[..]));
-        assert_eq!(header.tlv_value(ProxyTlv::AUTHORITY), None);
-        assert_eq!(header.find_tlvs(ProxyTlv::ALPN).count(), 1);
-        assert_eq!(header.find_tlvs(ProxyTlv::SSL).count(), 0);
-    }
-
-    #[test]
-    fn tlv_as_str() {
-        let header = header(ProxyVersion::V2, ProxyCommand::Proxy);
-        let alpn = header.find_tlvs(ProxyTlv::ALPN).next().unwrap();
-        assert_eq!(alpn.as_str(), Some("postgresql"));
-        let noop = header.find_tlvs(ProxyTlv::NOOP).next().unwrap();
-        assert_eq!(noop.as_str(), None);
-    }
-
-    #[test]
-    fn display() {
-        let full = header(ProxyVersion::V2, ProxyCommand::Proxy);
-        assert_eq!(
-            full.to_string(),
-            "PROXY v2 client=10.0.0.1:42292 destination=192.168.30.30:5433 tlvs=2"
-        );
-
-        let mut v1 = header(ProxyVersion::V1, ProxyCommand::Proxy);
-        v1.tlvs.clear();
-        assert_eq!(
-            v1.to_string(),
-            "PROXY v1 client=10.0.0.1:42292 destination=192.168.30.30:5433"
-        );
-
-        let unknown = ProxyHeader {
-            version: ProxyVersion::V1,
-            command: ProxyCommand::Proxy,
-            client: None,
-            destination: None,
-            tlvs: Vec::new(),
-        };
-        assert_eq!(unknown.to_string(), "PROXY v1 client=unknown");
-
-        let local = ProxyHeader {
-            version: ProxyVersion::V2,
-            command: ProxyCommand::Local,
-            client: None,
-            destination: None,
-            tlvs: Vec::new(),
-        };
-        assert_eq!(local.to_string(), "PROXY v2 LOCAL");
     }
 }

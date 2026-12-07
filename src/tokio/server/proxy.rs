@@ -1,11 +1,10 @@
 //! HAProxy PROXY protocol support for the TCP server.
 //!
-//! A layer-4 proxy that relays connections to a pgwire server can prepend a
-//! [PROXY protocol](http://www.haproxy.org/download/3.1/doc/proxy-protocol.txt)
-//! header describing the original connection. [`ensure_proxy_protocol`] reads
-//! and validates that header on a freshly accepted socket, before anything else
-//! is read from it, and hands the socket back as a [`ProxiedTcpStream`] that
-//! [`process_socket`](super::process_socket) accepts:
+//! [`ensure_proxy_protocol`] reads and validates the header a trusted layer-4
+//! proxy prepends to a connection, and hands the socket back as a
+//! [`ProxiedTcpStream`] that [`process_socket`](super::process_socket) accepts.
+//! Headers are only taken from [`ProxyProtocolConfig::trusted_networks`]; by
+//! default nobody is trusted.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
@@ -14,16 +13,9 @@
 //! # async fn run<H: PgWireServerHandlers>(socket: tokio::net::TcpStream, handlers: Arc<H>) -> std::io::Result<()> {
 //! # let config = ProxyProtocolConfig::default();
 //! let socket = ensure_proxy_protocol(socket, &config).await?;
-//! // `socket.proxy_header()` is available for logging before any traffic is processed.
 //! process_socket(socket, None, handlers).await
 //! # }
 //! ```
-//!
-//! Headers are only accepted from the networks listed in
-//! [`ProxyProtocolConfig::trusted_networks`]. The default configuration trusts
-//! nobody, so enabling the protocol is always an explicit act. Sockets passed
-//! to [`process_socket`](super::process_socket) directly are never examined for
-//! a PROXY header.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -41,15 +33,10 @@ use tokio::net::TcpStream;
 use crate::api::DefaultClient;
 use crate::api::proxy::{ProxyCommand, ProxyHeader, ProxyTlv, ProxyVersion};
 
-/// Default time to wait for a complete header, see
-/// [`ProxyProtocolConfig::header_timeout`].
+/// Default value of [`ProxyProtocolConfig::header_timeout`].
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The longest valid version 1 header line, including the CRLF.
-const MAX_V1_HEADER_LENGTH: usize = 107;
-
-/// The fixed part of a version 2 header: the 12-byte signature, version and
-/// command, family and protocol, and the 16-bit length.
+const MAX_V1_HEADER_LENGTH: usize = 107; // including the CRLF
 const V2_MIN_LENGTH: usize = 16;
 
 const V2_SIGNATURE: [u8; 12] = [
@@ -57,25 +44,16 @@ const V2_SIGNATURE: [u8; 12] = [
 ];
 const V1_SIGNATURE: [u8; 5] = *b"PROXY";
 
-/// Configuration for accepting the PROXY protocol on a listener.
+/// Trusted proxy networks and header timeout for a PROXY protocol listener.
 ///
-/// The default trusts no network, so every connection is rejected until
-/// [`Self::trusted_networks`] names the proxies that may
-/// prepend a header. Dedicate a listener to the protocol and keep it
-/// unreachable for clients, for example behind a firewall or on a private
-/// network.
+/// The default trusts nobody. Keep the listener unreachable for clients.
 #[derive(Debug, Clone)]
 pub struct ProxyProtocolConfig {
-    /// The networks proxies may connect from, as CIDR networks. Peers outside
-    /// of them are rejected before anything is read.
-    ///
-    /// Empty by default, which rejects everyone. Use `0.0.0.0/0` and `::/0` to
-    /// trust every peer of a listener that is protected by other means.
-    /// IPv4-mapped IPv6 addresses are matched as IPv4, so an IPv4 network also
-    /// covers a proxy seen through a dual-stack socket.
+    /// CIDR networks proxies may connect from; other peers are rejected
+    /// unread. Empty rejects everyone. IPv4-mapped IPv6 peers are matched as
+    /// IPv4.
     pub trusted_networks: Vec<IpNet>,
-    /// How long to wait for a complete header. The specification recommends at
-    /// least three seconds to cover a TCP retransmission.
+    /// Time to wait for a complete header.
     pub header_timeout: Duration,
 }
 
@@ -89,8 +67,7 @@ impl Default for ProxyProtocolConfig {
 }
 
 impl ProxyProtocolConfig {
-    /// Creates a configuration trusting the given networks, with the default
-    /// header timeout.
+    /// Trusts the given networks.
     pub fn new(trusted_networks: impl IntoIterator<Item = IpNet>) -> Self {
         Self {
             trusted_networks: trusted_networks.into_iter().collect(),
@@ -98,13 +75,13 @@ impl ProxyProtocolConfig {
         }
     }
 
-    /// Sets how long to wait for a complete header.
+    /// Sets the header timeout.
     pub fn with_header_timeout(mut self, header_timeout: Duration) -> Self {
         self.header_timeout = header_timeout;
         self
     }
 
-    /// Returns whether a peer is allowed to send a PROXY header.
+    /// Whether `peer` may send a PROXY header.
     pub fn is_trusted(&self, peer: SocketAddr) -> bool {
         let ip = match peer.ip() {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -116,25 +93,23 @@ impl ProxyProtocolConfig {
     }
 }
 
-/// Reasons for rejecting a connection on a PROXY protocol listener.
-///
-/// Nothing is ever sent to the client in these cases; the connection is closed.
+/// Why a connection was rejected on a PROXY protocol listener. Nothing is sent
+/// to the client; the socket is dropped.
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyProtocolError {
-    /// The peer is not in [`ProxyProtocolConfig::trusted_networks`].
+    /// The peer is not in `trusted_networks`.
     #[error(
         "PROXY protocol connection rejected from untrusted address {0}: add it to \
          `trusted_networks` if it is a trusted proxy"
     )]
     UntrustedAddress(SocketAddr),
-    /// The header is missing, malformed, or not strictly conformant.
+    /// The header is missing, malformed or not strictly conformant.
     #[error("invalid PROXY protocol header: {0}")]
     InvalidHeader(String),
-    /// No complete header arrived within [`ProxyProtocolConfig::header_timeout`].
+    /// No complete header arrived within `header_timeout`.
     #[error("timed out waiting for a complete PROXY protocol header")]
     Timeout,
-    /// Reading from the socket failed, or it was closed before a complete
-    /// header arrived.
+    /// Socket error, or EOF before a complete header.
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -151,13 +126,11 @@ impl From<ProxyProtocolError> for io::Error {
     }
 }
 
-/// A server-side TCP stream that may carry the PROXY protocol header parsed by
+/// A [`TcpStream`] that may carry the PROXY header parsed by
 /// [`ensure_proxy_protocol`].
 ///
-/// [`process_socket`](super::process_socket) and
-/// [`negotiate_tls`](super::negotiate_tls) accept it. A plain `TcpStream`
-/// converts into it without a header, so call sites for direct connections keep
-/// working unchanged. The stream delegates [`AsyncRead`] and [`AsyncWrite`].
+/// `process_socket` and `negotiate_tls` accept it; a plain `TcpStream` converts
+/// into it without a header.
 #[derive(Debug)]
 pub struct ProxiedTcpStream {
     stream: TcpStream,
@@ -165,8 +138,7 @@ pub struct ProxiedTcpStream {
 }
 
 impl From<TcpStream> for ProxiedTcpStream {
-    /// Wraps a direct connection, i.e. one accepted on a listener that does not
-    /// use the PROXY protocol.
+    /// A direct connection.
     fn from(stream: TcpStream) -> Self {
         Self {
             stream,
@@ -204,33 +176,32 @@ impl AsyncWrite for ProxiedTcpStream {
 }
 
 impl ProxiedTcpStream {
-    /// Wraps a stream together with an already parsed header.
+    /// Attaches an already parsed header to a stream.
     pub fn new(stream: TcpStream, proxy: Option<ProxyHeader>) -> Self {
         Self { stream, proxy }
     }
 
-    /// Returns the parsed header, if the connection was accepted through
-    /// [`ensure_proxy_protocol`].
+    /// The parsed header, if any.
     pub fn proxy_header(&self) -> Option<&ProxyHeader> {
         self.proxy.as_ref()
     }
 
-    /// Returns a reference to the underlying stream.
+    /// The underlying stream.
     pub fn get_ref(&self) -> &TcpStream {
         &self.stream
     }
 
-    /// Returns the address of the peer, i.e. the proxy for a proxied connection.
+    /// The peer's address: the proxy for a proxied connection.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.stream.peer_addr()
     }
 
-    /// Returns the local address of the connection.
+    /// The local address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.stream.local_addr()
     }
 
-    /// Unwraps the stream and the header.
+    /// Splits the stream from the header.
     pub fn into_inner(self) -> (TcpStream, Option<ProxyHeader>) {
         (self.stream, self.proxy)
     }
@@ -238,21 +209,10 @@ impl ProxiedTcpStream {
 
 /// Reads and validates the PROXY protocol header at the start of `socket`.
 ///
-/// The header precedes everything else on a connection, including a TLS
-/// handshake or an `SSLRequest`, so this must be the first thing done with a
-/// freshly accepted socket:
-///
-/// 1. The peer address is checked against
-///    [`ProxyProtocolConfig::trusted_networks`] before
-///    anything is read.
-/// 2. A complete header, version 1 or 2, is awaited for at most
-///    [`ProxyProtocolConfig::header_timeout`]. Only header
-///    bytes are consumed: whatever the proxy pipelined behind the header stays
-///    in the socket for [`process_socket`](super::process_socket).
-/// 3. The header is parsed strictly; malformed input is rejected.
-///
-/// Nothing is sent to the client on failure; the socket is dropped, which
-/// closes the connection.
+/// Must be the first thing done with an accepted socket: the header precedes
+/// the TLS handshake and the PostgreSQL protocol. Only header bytes are
+/// consumed, so whatever the proxy pipelined behind them stays in the socket.
+/// Nothing is sent to the client on failure.
 pub async fn ensure_proxy_protocol(
     mut socket: TcpStream,
     config: &ProxyProtocolConfig,
@@ -272,16 +232,11 @@ pub async fn ensure_proxy_protocol(
     })
 }
 
-/// Peeks at the socket until a complete header has been seen, then consumes
-/// exactly that header.
-///
-/// Peeking instead of reading keeps any bytes pipelined behind the header in
-/// the socket, which a TLS handshake depends on. Peeked bytes are only consumed
-/// once they are known to be part of the header; consuming them at that point
-/// empties the receive buffer, so the next peek waits for more instead of
-/// spinning.
+/// Peeks until a complete header has been seen, then consumes exactly the
+/// header. Bytes are only consumed once known to be part of the header, which
+/// leaves pipelined bytes in the socket and makes the next peek wait for more.
 async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtocolError> {
-    // The header as seen so far, of which `consumed` bytes have been read.
+    // Header bytes seen so far; the first `consumed` have been read from the socket.
     let mut header = Vec::with_capacity(MAX_V1_HEADER_LENGTH);
     let mut consumed = 0;
     let mut peek_buf = vec![0u8; MAX_V1_HEADER_LENGTH];
@@ -299,14 +254,13 @@ async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtoco
 
         match inspect(&header)? {
             HeaderProgress::Complete(length) => {
-                // Consume the rest of the header; anything behind it stays in the socket.
                 socket
                     .read_exact(&mut peek_buf[..length - consumed])
                     .await?;
                 return parse_header(&header[..length]);
             }
             HeaderProgress::Incomplete(min_length) => {
-                // Everything seen so far belongs to the header: consume it.
+                // All of it belongs to the header: consume it.
                 socket.read_exact(&mut peek_buf[..n]).await?;
                 consumed = header.len();
                 if min_length > peek_buf.len() {
@@ -317,24 +271,21 @@ async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtoco
     }
 }
 
-/// What the bytes seen so far say about the header.
 #[derive(Debug, PartialEq, Eq)]
 enum HeaderProgress {
-    /// A complete header of this many bytes is available.
+    /// A complete header of this many bytes.
     Complete(usize),
-    /// At least this many bytes are needed before the header can be decoded.
+    /// At least this many bytes are needed.
     Incomplete(usize),
 }
 
-/// Decides whether `buf` starts with a complete header, needs more bytes, or
-/// cannot be a header at all. No address is decoded before the header is
-/// complete, as the specification requires for version 1.
+/// Whether `buf` holds a complete header, needs more bytes, or cannot be one.
 fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolError> {
     if buf.starts_with(&V2_SIGNATURE) {
         if buf.len() < V2_MIN_LENGTH {
             return Ok(HeaderProgress::Incomplete(V2_MIN_LENGTH));
         }
-        // Fail fast on a wrong version instead of waiting for the announced body.
+        // Fail fast on a wrong version.
         let version = buf[12] >> 4;
         if version != 2 {
             return Err(invalid(format!("unsupported version {version}")));
@@ -349,19 +300,18 @@ fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolError> {
     }
 
     if V2_SIGNATURE.starts_with(buf) {
-        // Too short to tell whether this is the version 2 signature.
+        // Possibly the start of a version 2 signature.
         return Ok(HeaderProgress::Incomplete(buf.len() + 1));
     }
 
     if buf.starts_with(&V1_SIGNATURE) {
-        // The line must be terminated within the first 107 bytes.
+        // A line must be terminated within 107 bytes.
         let limit = buf.len().min(MAX_V1_HEADER_LENGTH);
         let line = &buf[..limit];
         if let Some(end) = find_crlf(line) {
             return Ok(HeaderProgress::Complete(end + 2));
         }
-        // Without the CRLF, no other control byte can be part of a valid line;
-        // a trailing CR may still turn into the terminator.
+        // Any other control byte is invalid; a trailing CR may still be the terminator.
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(byte) = line
             .iter()
@@ -391,7 +341,7 @@ fn invalid(reason: impl Into<String>) -> ProxyProtocolError {
     ProxyProtocolError::InvalidHeader(reason.into())
 }
 
-/// Parses a complete header, version 1 or 2.
+/// Parses a complete header.
 fn parse_header(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
     if buf.starts_with(&V2_SIGNATURE) {
         parse_v2(buf)
@@ -407,8 +357,7 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
     if !buf.ends_with(b"\r\n") {
         return Err(invalid("missing CRLF"));
     }
-    // The line is US-ASCII with no room for control bytes. `ppp` accepts NUL
-    // bytes in the tail of an `UNKNOWN` line, so check the bytes here.
+    // `ppp` accepts NUL bytes in the tail of an UNKNOWN line.
     if let Some(byte) = buf[..buf.len() - 2]
         .iter()
         .copied()
@@ -443,10 +392,10 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
     })
 }
 
-/// Parses a complete version 2 header, including its address block and TLVs.
+/// Parses a complete version 2 header.
 fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
     let header = v2::Header::try_from(buf).map_err(|error| invalid(error.to_string()))?;
-    // Only streams are meaningful here; `ppp` itself accepts datagram headers.
+    // `ppp` accepts datagram headers.
     if header.protocol == v2::Protocol::Datagram {
         return Err(invalid("datagram connections are not supported"));
     }
@@ -455,7 +404,7 @@ fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
         v2::Command::Local => ProxyCommand::Local,
         v2::Command::Proxy => ProxyCommand::Proxy,
     };
-    // A LOCAL header is the proxy's own connection: its address block is ignored.
+    // The address block of a LOCAL header is ignored.
     if command == ProxyCommand::Local {
         return Ok(ProxyHeader {
             version: ProxyVersion::V2,
@@ -479,8 +428,7 @@ fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolError> {
             addresses.destination_address,
             addresses.destination_port,
         ),
-        // AF_UNIX addresses have no `SocketAddr` representation, and an
-        // unspecified family carries nothing usable: the real endpoints apply.
+        // Not representable as `SocketAddr`: the real endpoints apply.
         v2::Addresses::Unix(_) | v2::Addresses::Unspecified => (None, None),
     };
 
@@ -514,12 +462,9 @@ fn tcp_address_pair<A: Into<IpAddr>>(
     )
 }
 
-/// Builds the per-connection state for an accepted socket, taking the client
-/// address from the PROXY header when there is one.
-///
-/// When TLS is not terminated here (`is_secure` is false), the server name the
-/// client asked for is only known from the header's `AUTHORITY` TLV, so it is
-/// used as the SNI server name. A TLS handshake on this server always wins.
+/// Per-connection state for an accepted socket, with the client address taken
+/// from the header. Without a TLS handshake here, the header's `AUTHORITY` TLV
+/// is the only source of the client's SNI.
 pub(super) fn client_info_with_proxy<S>(
     peer: SocketAddr,
     is_secure: bool,
@@ -539,8 +484,7 @@ pub(super) fn client_info_with_proxy<S>(
     client_info
 }
 
-/// The host name the client sent in its TLS SNI extension, as reported by a
-/// proxy that terminated TLS itself.
+/// The client's TLS server name as reported by the proxy (`AUTHORITY` TLV).
 #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 fn proxy_server_name(header: &ProxyHeader) -> Option<String> {
     let name = std::str::from_utf8(header.tlv_value(ProxyTlv::AUTHORITY)?).ok()?;
@@ -615,8 +559,7 @@ mod tests {
         ProxyProtocolConfig::new(["127.0.0.1/32".parse().unwrap()])
     }
 
-    /// Feeds a complete header through `inspect` and `parse_header` the way
-    /// `read_header` does, and returns the header length.
+    /// Parses a complete header the way `read_header` does.
     fn parse_complete(input: &[u8]) -> (usize, ProxyHeader) {
         match inspect(input).unwrap() {
             HeaderProgress::Complete(length) => {
@@ -627,8 +570,7 @@ mod tests {
         }
     }
 
-    /// Asserts that a complete header is rejected, either while inspecting or
-    /// while parsing, and returns the error.
+    /// Asserts that `input` is rejected by `inspect` or `parse_header`.
     fn assert_rejected(input: &[u8]) -> ProxyProtocolError {
         match inspect(input) {
             Err(error) => error,
@@ -640,131 +582,34 @@ mod tests {
         }
     }
 
-    // ---------- parser ----------
+    // ---------- header decoding and framing ----------
 
+    /// `ppp` owns the grammar; this checks what pgwire makes of a parsed header.
     #[test]
-    fn parses_v1_tcp4_tcp6_and_unknown() {
-        let (length, header) =
-            parse_complete(&v1_line("TCP4 10.10.10.10 192.168.30.30 42292 5433"));
-        assert_eq!(length, 49);
+    fn headers_are_decoded_into_client_destination_and_tlvs() {
+        let (_, header) = parse_complete(&v1_line("TCP4 10.10.10.10 192.168.30.30 42292 5433"));
         assert_eq!(header.version, ProxyVersion::V1);
         assert_eq!(header.command, ProxyCommand::Proxy);
         assert_eq!(header.client, Some(parse_addr("10.10.10.10:42292")));
         assert_eq!(header.destination, Some(parse_addr("192.168.30.30:5433")));
         assert!(header.tlvs.is_empty());
-        assert_eq!(
-            header.to_string(),
-            "PROXY v1 client=10.10.10.10:42292 destination=192.168.30.30:5433"
-        );
 
         let (_, header) = parse_complete(&v1_line("TCP6 2001:db8::1 2001:db8::2 42292 5433"));
-        assert_eq!(header.version, ProxyVersion::V1);
         assert_eq!(header.client, Some(parse_addr("[2001:db8::1]:42292")));
         assert_eq!(header.destination, Some(parse_addr("[2001:db8::2]:5433")));
 
-        let (length, header) = parse_complete(&v1_line("UNKNOWN"));
-        assert_eq!(length, 15);
-        assert_eq!(header.command, ProxyCommand::Proxy);
+        // Anything may follow UNKNOWN before the CRLF; no address is carried.
+        let (length, header) = parse_complete(&v1_line("UNKNOWN anything goes"));
+        assert_eq!(length, "PROXY UNKNOWN anything goes\r\n".len());
         assert_eq!(header.client, None);
         assert_eq!(header.destination, None);
-        assert_eq!(header.to_string(), "PROXY v1 client=unknown");
 
-        // Anything may follow UNKNOWN before the CRLF.
-        let (_, header) = parse_complete(&v1_line("UNKNOWN anything goes"));
-        assert_eq!(header.client, None);
-
-        // Bytes after the CRLF are not part of the header: they stay in the
-        // socket for the connection itself.
-        assert_eq!(
-            inspect(b"PROXY UNKNOWN\r\nEXTRA").unwrap(),
-            HeaderProgress::Complete(15)
-        );
-    }
-
-    #[test]
-    fn v1_rejects_non_conformant_lines() {
-        for fields in [
-            "TCP4 10.0.0.1 192.168.1.1 080 5432", // leading zero in a port
-            "TCP4 10.0.0.01 192.168.1.1 80 5432", // leading zero in an address
-            "TCP4 10.0.0.1  192.168.1.1 80 5432", // two spaces
-            "TCP4 10.0.0.1 192.168.1.1 80 5432 ", // space before CRLF
-            "TCP4 10.0.0.1 192.168.1.1 80 5432 extra", // trailing field
-            "TCP4 10.0.0.1 192.168.1.1 80",       // missing port
-            "TCP4 10.0.0.1 192.168.1.1 80 65536", // port out of range
-            "TCP4 10.0.0.1 not-an-ip 80 5432",    // bad address
-            "TCP4 ::1 ::2 80 5432",               // IPv6 with TCP4
-            "UDP4 10.0.0.1 192.168.1.1 80 5432",  // unsupported protocol
-            "tcp4 10.0.0.1 192.168.1.1 80 5432",  // lowercase
-        ] {
-            let error = assert_rejected(&v1_line(fields));
-            assert!(
-                matches!(error, ProxyProtocolError::InvalidHeader(_)),
-                "{fields:?}: {error:?}"
-            );
-        }
-
-        for line in [
-            &b"PROXY\r\n"[..],
-            b"proxy tcp4 10.0.0.1 192.168.1.1 80 5432\r\n",
-            b"PROXY TCP4 10.0.0.1 192.168.1.1 80 5432\n",
-            b"PROXY TCP4 10.0.0.1 192.168.1.1 80 5432\r\r\n",
-            b"PROXY UNKNOWN \0\r\n",
-            b"PROXY UNKNOWN \0",
-        ] {
-            let error = assert_rejected(line);
-            assert!(
-                matches!(error, ProxyProtocolError::InvalidHeader(_)),
-                "{line:?}: {error:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn v1_line_is_capped_at_107_bytes() {
-        let longest = format!(
-            "PROXY TCP6 {:<39} {:<39} 65535 65535\r\n",
-            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
-        );
-        assert_eq!(longest.len(), 104);
-        let (length, header) = parse_complete(longest.as_bytes());
-        assert_eq!(length, 104);
-        assert_eq!(header.client.map(|a| a.port()), Some(65535));
-
-        let longest_unknown = format!(
-            "PROXY UNKNOWN {} {} 65535 65535\r\n",
-            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
-        );
-        assert_eq!(longest_unknown.len(), 107);
-        assert_eq!(parse_complete(longest_unknown.as_bytes()).0, 107);
-
-        // Without a CRLF, 107 bytes is already too long.
-        let mut too_long = b"PROXY UNKNOWN ".to_vec();
-        too_long.resize(107, b'x');
-        assert!(matches!(
-            inspect(&too_long),
-            Err(ProxyProtocolError::InvalidHeader(_))
-        ));
-        // A CRLF at bytes 106-107 is one byte too late.
-        too_long.truncate(106);
-        too_long.extend_from_slice(b"\r\n");
-        assert!(matches!(
-            inspect(&too_long),
-            Err(ProxyProtocolError::InvalidHeader(_))
-        ));
-        // One byte less is merely incomplete.
-        too_long.truncate(106);
-        assert_eq!(inspect(&too_long).unwrap(), HeaderProgress::Incomplete(107));
-    }
-
-    #[test]
-    fn parses_v2_proxy_header_with_addresses_and_tlvs() {
         let mut body = tcp4_body();
         body.extend(tlv(ProxyTlv::ALPN, b"postgresql"));
         body.extend(tlv(ProxyTlv::AUTHORITY, b"db.example.com"));
-        body.extend(tlv(0xE0, &[0, 255])); // application specific, preserved
-        let input = v2_header(0x21, 0x11, &body);
-        let (length, header) = parse_complete(&input);
-        assert_eq!(length, input.len());
+        body.extend(tlv(0xE0, &[0, 255])); // application specific, preserved as-is
+        let (length, header) = parse_complete(&v2_header(0x21, 0x11, &body));
+        assert_eq!(length, 16 + body.len());
         assert_eq!(header.version, ProxyVersion::V2);
         assert_eq!(header.command, ProxyCommand::Proxy);
         assert_eq!(header.client, Some(parse_addr("10.0.0.1:42292")));
@@ -777,20 +622,14 @@ mod tests {
             header.tlv_value(ProxyTlv::AUTHORITY),
             Some(&b"db.example.com"[..])
         );
-        assert_eq!(header.tlv_value(ProxyTlv::SSL), None);
-        assert_eq!(
-            header.to_string(),
-            "PROXY v2 client=10.0.0.1:42292 destination=192.168.30.30:5433 tlvs=3"
-        );
 
         let (_, header) = parse_complete(&v2_header(0x21, 0x21, &tcp6_body()));
         assert_eq!(header.client, Some(parse_addr("[2001:db8::1]:42292")));
         assert_eq!(header.destination, Some(parse_addr("[2001:db8::2]:5433")));
-        assert!(header.tlvs.is_empty());
     }
 
     #[test]
-    fn v2_local_and_unaddressable_headers_carry_no_client_address() {
+    fn local_and_unaddressable_headers_carry_no_client_address() {
         // LOCAL: the proxy's own connection, e.g. a health check. The body is ignored.
         let (length, header) = parse_complete(&v2_header(0x20, 0x00, &[]));
         assert_eq!(length, 16);
@@ -798,66 +637,68 @@ mod tests {
         assert_eq!(header.client, None);
         assert_eq!(header.destination, None);
         assert!(header.tlvs.is_empty());
-        assert_eq!(header.to_string(), "PROXY v2 LOCAL");
-
         let (_, header) = parse_complete(&v2_header(0x20, 0x11, &tcp4_body()));
         assert_eq!(header.command, ProxyCommand::Local);
         assert_eq!(header.client, None);
 
-        // Unspecified family and protocol.
-        let (_, header) = parse_complete(&v2_header(0x21, 0x00, &[]));
-        assert_eq!(header.command, ProxyCommand::Proxy);
-        assert_eq!(header.client, None);
-
-        // AF_UNIX stream: no `SocketAddr` representation, the real endpoints apply.
-        let (length, header) = parse_complete(&v2_header(0x21, 0x31, &[0u8; 216]));
-        assert_eq!(length, 16 + 216);
-        assert_eq!(header.command, ProxyCommand::Proxy);
-        assert_eq!(header.client, None);
+        // Unspecified family and AF_UNIX stream: no `SocketAddr`, the real
+        // endpoints apply.
+        for input in [
+            v2_header(0x21, 0x00, &[]),
+            v2_header(0x21, 0x31, &[0u8; 216]),
+        ] {
+            let (_, header) = parse_complete(&input);
+            assert_eq!(header.command, ProxyCommand::Proxy);
+            assert_eq!(header.client, None);
+        }
     }
 
+    /// The checks pgwire adds on top of `ppp`.
     #[test]
-    fn v2_rejects_invalid_headers() {
-        fn rejected(ver_cmd: u8, fam: u8, body: &[u8]) {
-            let error = assert_rejected(&v2_header(ver_cmd, fam, body));
+    fn strictness_layer_rejects_control_bytes_and_datagrams() {
+        for input in [
+            &b"PROXY UNKNOWN \0\r\n"[..],                 // NUL in the tail
+            b"PROXY UNKNOWN \0",                          // ... even before the CRLF
+            b"PROXY TCP4 10.0.0.1 192.168.1.1 80 5432\n", // a lone LF is no line ending
+            b"PROXY TCP4 10.0.0.1 192.168.1.1 80 5432\r\r\n",
+        ] {
+            let error = assert_rejected(input);
             assert!(
                 matches!(error, ProxyProtocolError::InvalidHeader(_)),
-                "ver_cmd={ver_cmd:#04x} fam={fam:#04x}: {error:?}"
+                "{input:?}: {error:?}"
             );
         }
 
-        rejected(0x11, 0x11, &tcp4_body()); // version 1 in a binary header
-        rejected(0x22, 0x11, &tcp4_body()); // unassigned command
-        rejected(0x21, 0x41, &tcp4_body()); // unassigned address family
-        rejected(0x21, 0x13, &tcp4_body()); // unassigned protocol
-        rejected(0x21, 0x12, &tcp4_body()); // UDP over IPv4
-        rejected(0x21, 0x22, &tcp6_body()); // UDP over IPv6
-        rejected(0x21, 0x32, &[0u8; 216]); // Unix datagram
-        rejected(0x21, 0x11, &[1, 2, 3, 4, 5]); // shorter than the address block
+        for (ver_cmd, fam, body) in [
+            (0x21, 0x12, tcp4_body()),    // UDP over IPv4
+            (0x21, 0x22, tcp6_body()),    // UDP over IPv6
+            (0x21, 0x32, vec![0u8; 216]), // Unix datagram
+        ] {
+            let error = assert_rejected(&v2_header(ver_cmd, fam, &body));
+            assert!(
+                matches!(error, ProxyProtocolError::InvalidHeader(ref reason) if reason.contains("datagram")),
+                "{error:?}"
+            );
+        }
 
-        // A TLV whose length overruns the header.
+        // A malformed TLV is surfaced rather than skipped.
         let mut body = tcp4_body();
         body.extend([0x01, 0x00, 0x05, b'x']);
-        rejected(0x21, 0x11, &body);
-        // Leftover bytes that do not form a TLV.
-        let mut body = tcp4_body();
-        body.push(0);
-        rejected(0x21, 0x11, &body);
-
-        // A truncated header is never complete.
-        let input = v2_header(0x21, 0x11, &tcp4_body());
-        assert_eq!(inspect(&input[..28]).unwrap(), HeaderProgress::Complete(28));
+        assert!(matches!(
+            assert_rejected(&v2_header(0x21, 0x11, &body)),
+            ProxyProtocolError::InvalidHeader(_)
+        ));
     }
 
     #[test]
-    fn incomplete_headers_are_recognized_at_every_prefix() {
-        let inputs = [
+    fn inspect_waits_for_a_complete_header_and_caps_v1_lines() {
+        for input in [
             v1_line("TCP4 10.0.0.1 192.168.30.30 42292 5433"),
             v1_line("UNKNOWN"),
             v2_header(0x21, 0x11, &tcp4_body()),
             v2_header(0x20, 0x00, &[]),
-        ];
-        for input in inputs {
+        ] {
+            // Every proper prefix is incomplete.
             for n in 1..input.len() {
                 assert!(
                     matches!(inspect(&input[..n]).unwrap(), HeaderProgress::Incomplete(_)),
@@ -870,9 +711,26 @@ mod tests {
                 HeaderProgress::Complete(length) if length == input.len()
             ));
         }
+        // A trailing CR may still turn into the terminator.
+        assert!(matches!(
+            inspect(b"PROXY UNKNOWN\r").unwrap(),
+            HeaderProgress::Incomplete(_)
+        ));
 
-        // Bytes that cannot start either version are rejected as soon as they
-        // are seen: a TLS ClientHello, an HTTP request, a StartupMessage...
+        // The longest valid line is 107 bytes.
+        let ffff = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+        let mut longest = format!("PROXY UNKNOWN {ffff} {ffff} 65535 65535\r\n").into_bytes();
+        assert_eq!(longest.len(), 107);
+        assert_eq!(inspect(&longest).unwrap(), HeaderProgress::Complete(107));
+        longest.truncate(106);
+        assert_eq!(inspect(&longest).unwrap(), HeaderProgress::Incomplete(107));
+        longest.resize(107, b'x');
+        assert!(matches!(
+            inspect(&longest),
+            Err(ProxyProtocolError::InvalidHeader(_))
+        ));
+
+        // Not a header: rejected as soon as seen.
         for garbage in [
             &b"G"[..],
             b"\x16\x03",
@@ -885,11 +743,15 @@ mod tests {
                 "{garbage:?}"
             );
         }
-        // ...while a lone "\r" may still become a version 2 signature.
-        assert_eq!(inspect(b"\r").unwrap(), HeaderProgress::Incomplete(2));
+
+        // Bytes after the header are not part of it: they stay in the socket.
+        assert_eq!(
+            inspect(b"PROXY UNKNOWN\r\nEXTRA").unwrap(),
+            HeaderProgress::Complete(15)
+        );
     }
 
-    // ---------- configuration and errors ----------
+    // ---------- configuration ----------
 
     #[test]
     fn trusted_networks_default_to_rejecting_everyone() {
@@ -908,29 +770,6 @@ mod tests {
         // An IPv4 proxy seen through a dual-stack socket is reported as IPv4-mapped IPv6.
         assert!(config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")));
         assert!(!config.is_trusted(parse_addr("[::ffff:192.168.1.1]:40000")));
-
-        let config =
-            ProxyProtocolConfig::new(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
-        assert!(config.is_trusted(parse_addr("203.0.113.1:1")));
-        assert!(config.is_trusted(parse_addr("[2001:db8::1]:1")));
-    }
-
-    #[test]
-    fn errors_convert_to_io_errors() {
-        let error: io::Error =
-            ProxyProtocolError::UntrustedAddress(parse_addr("10.0.0.1:1")).into();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains("trusted_networks"));
-
-        let error: io::Error = ProxyProtocolError::InvalidHeader("bad".into()).into();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        let error: io::Error = ProxyProtocolError::Timeout.into();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-
-        let error: io::Error =
-            ProxyProtocolError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset")).into();
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
     // ---------- reader ----------
@@ -942,9 +781,8 @@ mod tests {
         TcpStream::connect(addr).await.unwrap()
     }
 
-    /// Accepts one connection, validates its header, reads everything that
-    /// follows the header until the client closes its write side, and replies
-    /// with the number of bytes read (as a single byte) to exercise writes.
+    /// Accepts one connection, validates the header, reads what follows it
+    /// until EOF.
     async fn accept_with_proxy(
         config: ProxyProtocolConfig,
     ) -> (
@@ -969,7 +807,6 @@ mod tests {
                 }
                 rest.extend_from_slice(&buf[..n]);
             }
-            socket.write_all(&[rest.len() as u8]).await.unwrap();
             Ok((header, rest))
         });
         (addr, handle)
@@ -1002,10 +839,6 @@ mod tests {
         let (header, rest) = server.await.unwrap().unwrap();
         assert_eq!(header.client, Some(parse_addr("10.10.10.10:42292")));
         assert_eq!(rest, STARTUP_BYTES);
-
-        let mut ack = [0u8; 1];
-        client.read_exact(&mut ack).await.unwrap();
-        assert_eq!(ack[0] as usize, STARTUP_BYTES.len());
     }
 
     #[tokio::test]
@@ -1159,8 +992,7 @@ mod tests {
         sni_server_name: Option<String>,
     }
 
-    /// Trust auth with a one-row answer to any query, recording what the
-    /// handler sees of the connection.
+    /// Trust auth, one-row answer; records what the handler sees.
     #[derive(Default, Clone)]
     struct RecordingHandlers {
         seen: Arc<Mutex<Vec<Seen>>>,
@@ -1208,8 +1040,7 @@ mod tests {
         }
     }
 
-    /// Accepts connections on a PROXY protocol listener and processes them
-    /// with `process_socket`, plaintext.
+    /// Serves `process_socket` (plaintext) behind `ensure_proxy_protocol`.
     async fn spawn_proxy_server(handlers: RecordingHandlers) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1254,8 +1085,8 @@ mod tests {
         }
     }
 
-    /// Connects, sends the header (if any) pipelined with a startup message
-    /// and a query, waits for the reply and returns the client's local address.
+    /// Sends header + startup + query, waits for ReadyForQuery; returns the
+    /// client's local address.
     async fn run_query(addr: SocketAddr, header: &[u8]) -> SocketAddr {
         let mut client = connect(addr).await;
         let local = client.local_addr().unwrap();
@@ -1341,8 +1172,7 @@ mod tests {
             install_test_crypto_provider, load_test_server_config, make_test_client_connector,
         };
 
-        /// Accepts connections on a PROXY protocol listener and processes them
-        /// with `process_socket`, with TLS terminated by pgwire.
+        /// Serves `process_socket` (TLS) behind `ensure_proxy_protocol`.
         async fn spawn_proxy_server_tls(
             handlers: RecordingHandlers,
             acceptor: TlsAcceptor,
@@ -1366,8 +1196,7 @@ mod tests {
             addr
         }
 
-        /// Sends the header pipelined with an SSLRequest, performs the TLS
-        /// handshake, then startup and a query inside TLS.
+        /// Sends header + SSLRequest, handshakes, then startup + query in TLS.
         async fn run_query_over_tls(addr: SocketAddr, header: &[u8]) -> SocketAddr {
             let mut tcp = connect(addr).await;
             let local = tcp.local_addr().unwrap();

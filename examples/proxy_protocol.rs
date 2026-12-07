@@ -1,13 +1,7 @@
-//! A pgwire server behind a layer-4 proxy that speaks the PROXY protocol
-//! (HAProxy, nginx `stream`, a cloud load balancer, ...).
-//!
-//! The listener on port 5433 only accepts connections from the networks in
-//! `ProxyProtocolConfig::trusted_networks`, expects a PROXY header (version 1
-//! or 2) as the first bytes of every connection, and then processes the
-//! connection exactly like `examples/server.rs` does. Handlers see the client
-//! address advertised in the header, not the proxy's.
-//!
-//! With HAProxy in front:
+//! A pgwire server behind a PROXY protocol proxy. The listener on 5433 only
+//! accepts the networks in `ProxyProtocolConfig::trusted_networks` and expects
+//! a PROXY header (v1 or v2) first; handlers then see the client address from
+//! the header. With HAProxy in front, `psql -h 127.0.0.1 -p 5432`:
 //!
 //! ```text
 //! frontend pgsql
@@ -19,12 +13,7 @@
 //!     server pg 127.0.0.1:5433 send-proxy-v2
 //! ```
 //!
-//! then `psql -h 127.0.0.1 -p 5432`. Without a proxy, send a header by hand and
-//! watch it being logged:
-//!
-//! ```text
-//! printf 'PROXY TCP4 10.10.10.10 127.0.0.1 40000 5433\r\n' | nc 127.0.0.1 5433
-//! ```
+//! Or send a header by hand: `printf 'PROXY TCP4 10.10.10.10 127.0.0.1 40000 5433\r\n' | nc 127.0.0.1 5433`
 
 use std::sync::Arc;
 
@@ -51,8 +40,7 @@ impl PgWireServerHandlers for common::DummyProcessorFactory {
 pub async fn main() {
     let factory = Arc::new(common::DummyProcessorFactory::new());
 
-    // Only the proxy may use this listener. Every other peer is rejected before
-    // it can send anything.
+    // Every other peer is rejected before it can send anything.
     let config = Arc::new(ProxyProtocolConfig::new(["127.0.0.1/32".parse().unwrap()]));
 
     let server_addr = "127.0.0.1:5433";
@@ -69,7 +57,6 @@ pub async fn main() {
             let socket = match ensure_proxy_protocol(socket, &config).await {
                 Ok(socket) => socket,
                 Err(error) => {
-                    // Nothing was sent to the client: it only sees a closed connection.
                     eprintln!("{peer}: {error}");
                     return;
                 }
