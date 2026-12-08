@@ -19,23 +19,20 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ipnet::IpNet;
 use ppp::v1;
 use ppp::v2;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use crate::api::DefaultClient;
 use crate::api::proxy::{ProxyCommand, ProxyHeader, ProxyTlv, ProxyVersion};
 use crate::error::{PgWireResult, ProxyProtocolErrorReason};
 
-/// Default value of [`ProxyProtocolConfig::header_timeout`].
-pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_V1_HEADER_LENGTH: usize = 107; // including the CRLF
 const V2_MIN_LENGTH: usize = 16;
@@ -54,7 +51,7 @@ pub struct ProxyProtocolConfig {
     /// unread. Empty rejects everyone. IPv4-mapped IPv6 peers are matched as
     /// IPv4.
     pub trusted_networks: Vec<IpNet>,
-    /// Time to wait for a complete header.
+    /// Time to wait for a complete header. 10 seconds by default.
     pub header_timeout: Duration,
 }
 
@@ -82,8 +79,7 @@ impl ProxyProtocolConfig {
         self
     }
 
-    /// Whether `peer` may send a PROXY header.
-    pub fn is_trusted(&self, peer: SocketAddr) -> bool {
+    fn is_trusted(&self, peer: SocketAddr) -> bool {
         let ip = match peer.ip() {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
             ip => ip,
@@ -116,34 +112,6 @@ impl From<TcpStream> for ProxiedTcpStream {
     }
 }
 
-impl AsyncRead for ProxiedTcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for ProxiedTcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
-    }
-}
-
 impl ProxiedTcpStream {
     /// The parsed header, if any.
     pub fn proxy_header(&self) -> Option<&ProxyHeader> {
@@ -153,16 +121,6 @@ impl ProxiedTcpStream {
     /// The underlying stream.
     pub fn get_ref(&self) -> &TcpStream {
         &self.stream
-    }
-
-    /// The peer's address: the proxy for a proxied connection.
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.stream.peer_addr()
-    }
-
-    /// The local address.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.stream.local_addr()
     }
 
     /// Splits the stream from the header.
@@ -484,7 +442,7 @@ mod tests {
     use super::*;
     use std::net::Ipv6Addr;
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncRead, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
@@ -803,8 +761,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = ensure_proxy_protocol(socket, &config).await?;
-            let header = socket.proxy_header().cloned().unwrap();
+            let (mut socket, header) = ensure_proxy_protocol(socket, &config).await?.into_inner();
+            let header = header.unwrap();
             let mut rest = Vec::new();
             let mut buf = [0u8; 256];
             loop {

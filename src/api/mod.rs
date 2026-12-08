@@ -131,7 +131,8 @@ impl SessionExtensions {
 // TODO: add oauth scope and issuer
 /// Describe a client information holder
 pub trait ClientInfo {
-    /// Returns the client's socket address.
+    /// Returns the client's address: the one forwarded in a PROXY protocol
+    /// header when there is one, otherwise the TCP peer.
     fn socket_addr(&self) -> SocketAddr;
 
     /// Returns whether the connection is secured (TLS).
@@ -213,7 +214,7 @@ pub const METADATA_APPLICATION_NAME: &str = "application_name";
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct DefaultClient<S> {
-    /// The client's socket address.
+    /// The client's address, see [`ClientInfo::socket_addr`].
     pub socket_addr: SocketAddr,
     /// Whether the connection is secured with TLS.
     pub is_secure: bool,
