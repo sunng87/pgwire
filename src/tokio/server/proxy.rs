@@ -35,12 +35,8 @@ use crate::error::{PgWireResult, ProxyProtocolErrorReason};
 const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_V1_HEADER_LENGTH: usize = 107; // including the CRLF
-const V2_MIN_LENGTH: usize = 16;
-
-const V2_SIGNATURE: [u8; 12] = [
-    0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
-];
-const V1_SIGNATURE: [u8; 5] = *b"PROXY";
+/// Signature, version and command, family and protocol, 16-bit length.
+const V2_MIN_LENGTH: usize = v2::PROTOCOL_PREFIX.len() + 4;
 
 /// Trusted proxy networks and header timeout for a PROXY protocol listener.
 ///
@@ -181,11 +177,15 @@ async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtoco
         header.extend_from_slice(&peek_buf[..n]);
 
         match inspect(&header)? {
-            HeaderProgress::Complete(length) => {
+            HeaderProgress::Complete { length, version } => {
                 socket
                     .read_exact(&mut peek_buf[..length - consumed])
                     .await?;
-                return parse_header(&header[..length]);
+                let header = &header[..length];
+                return match version {
+                    ProxyVersion::V1 => parse_v1(header),
+                    ProxyVersion::V2 => parse_v2(header),
+                };
             }
             HeaderProgress::Incomplete(min_length) => {
                 // All of it belongs to the header: consume it.
@@ -202,42 +202,52 @@ async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtoco
 #[derive(Debug, PartialEq, Eq)]
 enum HeaderProgress {
     /// A complete header of this many bytes.
-    Complete(usize),
+    Complete {
+        length: usize,
+        version: ProxyVersion,
+    },
     /// At least this many bytes are needed.
     Incomplete(usize),
 }
 
 /// Whether `buf` holds a complete header, needs more bytes, or cannot be one.
 fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolErrorReason> {
-    if buf.starts_with(&V2_SIGNATURE) {
+    if buf.starts_with(v2::PROTOCOL_PREFIX) {
         if buf.len() < V2_MIN_LENGTH {
             return Ok(HeaderProgress::Incomplete(V2_MIN_LENGTH));
         }
         // Fail fast on a wrong version.
-        let version = buf[12] >> 4;
-        if version != 2 {
-            return Err(invalid(format!("unsupported version {version}")));
+        let ver_cmd = buf[v2::PROTOCOL_PREFIX.len()];
+        if ver_cmd & 0xF0 != v2::Version::Two as u8 {
+            return Err(invalid(format!("unsupported version {}", ver_cmd >> 4)));
         }
-        let length = u16::from_be_bytes([buf[14], buf[15]]) as usize;
+        let length = u16::from_be_bytes([buf[V2_MIN_LENGTH - 2], buf[V2_MIN_LENGTH - 1]]) as usize;
         let total = V2_MIN_LENGTH + length;
         return Ok(if buf.len() < total {
             HeaderProgress::Incomplete(total)
         } else {
-            HeaderProgress::Complete(total)
+            HeaderProgress::Complete {
+                length: total,
+                version: ProxyVersion::V2,
+            }
         });
     }
 
-    if V2_SIGNATURE.starts_with(buf) {
+    if v2::PROTOCOL_PREFIX.starts_with(buf) {
         // Possibly the start of a version 2 signature.
         return Ok(HeaderProgress::Incomplete(buf.len() + 1));
     }
 
-    if buf.starts_with(&V1_SIGNATURE) {
+    let prefix = v1::PROTOCOL_PREFIX.as_bytes();
+    if buf.starts_with(prefix) {
         // A line must be terminated within 107 bytes.
         let limit = buf.len().min(MAX_V1_HEADER_LENGTH);
         let line = &buf[..limit];
         if let Some(end) = find_crlf(line) {
-            return Ok(HeaderProgress::Complete(end + 2));
+            return Ok(HeaderProgress::Complete {
+                length: end + v1::PROTOCOL_SUFFIX.len(),
+                version: ProxyVersion::V1,
+            });
         }
         // Any other control byte is invalid; a trailing CR may still be the terminator.
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -254,7 +264,7 @@ fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolErrorReason> {
         return Ok(HeaderProgress::Incomplete(buf.len() + 1));
     }
 
-    if V1_SIGNATURE.starts_with(buf) {
+    if prefix.starts_with(buf) {
         return Ok(HeaderProgress::Incomplete(buf.len() + 1));
     }
 
@@ -262,31 +272,21 @@ fn inspect(buf: &[u8]) -> Result<HeaderProgress, ProxyProtocolErrorReason> {
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|window| window == b"\r\n")
+    buf.windows(2)
+        .position(|window| window == v1::PROTOCOL_SUFFIX.as_bytes())
 }
 
 fn invalid(reason: impl Into<String>) -> ProxyProtocolErrorReason {
     ProxyProtocolErrorReason::InvalidHeader(reason.into())
 }
 
-/// Parses a complete header.
-fn parse_header(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
-    if buf.starts_with(&V2_SIGNATURE) {
-        parse_v2(buf)
-    } else if buf.starts_with(&V1_SIGNATURE) {
-        parse_v1(buf)
-    } else {
-        Err(invalid("not a PROXY protocol header"))
-    }
-}
-
 /// Parses a complete version 1 line, CRLF included.
 fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
-    if !buf.ends_with(b"\r\n") {
+    let Some(line) = buf.strip_suffix(v1::PROTOCOL_SUFFIX.as_bytes()) else {
         return Err(invalid("missing CRLF"));
-    }
+    };
     // `ppp` accepts NUL bytes in the tail of an UNKNOWN line.
-    if let Some(byte) = buf[..buf.len() - 2]
+    if let Some(byte) = line
         .iter()
         .copied()
         .find(|byte| !(0x20..=0x7E).contains(byte))
@@ -295,9 +295,9 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     }
 
     // The rest of an UNKNOWN line is ignored, and `ppp` only tolerates a short one.
-    let line = &buf[..buf.len() - 2];
-    if let Some(tail) = line.strip_prefix(b"PROXY UNKNOWN")
-        && (tail.is_empty() || tail[0] == b' ')
+    let mut fields = line.splitn(3, |byte| *byte == v1::SEPARATOR as u8);
+    if fields.next() == Some(v1::PROTOCOL_PREFIX.as_bytes())
+        && fields.next() == Some(v1::UNKNOWN.as_bytes())
     {
         return Ok(ProxyHeader {
             version: ProxyVersion::V1,
@@ -338,7 +338,7 @@ fn parse_v1(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
 fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     // LOCAL is the proxy's own connection: the whole address block is ignored,
     // whatever family, protocol or length it declares.
-    if buf[12] & 0x0F == 0x00 {
+    if buf[v2::PROTOCOL_PREFIX.len()] == v2::Version::Two | v2::Command::Local {
         return Ok(ProxyHeader {
             version: ProxyVersion::V2,
             command: ProxyCommand::Local,
@@ -468,7 +468,7 @@ mod tests {
     }
 
     fn v2_header(ver_cmd: u8, fam: u8, body: &[u8]) -> Vec<u8> {
-        let mut header = V2_SIGNATURE.to_vec();
+        let mut header = v2::PROTOCOL_PREFIX.to_vec();
         header.extend_from_slice(&[ver_cmd, fam]);
         header.extend_from_slice(&(body.len() as u16).to_be_bytes());
         header.extend_from_slice(body);
@@ -502,25 +502,34 @@ mod tests {
         ProxyProtocolConfig::new(["127.0.0.1/32".parse().unwrap()])
     }
 
+    fn parse(version: ProxyVersion, bytes: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
+        match version {
+            ProxyVersion::V1 => parse_v1(bytes),
+            ProxyVersion::V2 => parse_v2(bytes),
+        }
+    }
+
     /// Parses a complete header the way `read_header` does.
     fn parse_complete(input: &[u8]) -> (usize, ProxyHeader) {
         match inspect(input).unwrap() {
-            HeaderProgress::Complete(length) => {
+            HeaderProgress::Complete { length, version } => {
                 assert!(length <= input.len());
-                (length, parse_header(&input[..length]).unwrap())
+                (length, parse(version, &input[..length]).unwrap())
             }
             HeaderProgress::Incomplete(_) => panic!("expected a complete header"),
         }
     }
 
-    /// Asserts that `input` is rejected by `inspect` or `parse_header`.
+    /// Asserts that `input` is rejected by `inspect` or the parser.
     fn assert_rejected(input: &[u8]) -> ProxyProtocolErrorReason {
         match inspect(input) {
             Err(error) => error,
-            Ok(HeaderProgress::Complete(length)) => match parse_header(&input[..length]) {
-                Err(error) => error,
-                Ok(header) => panic!("expected rejection, got {header:?}"),
-            },
+            Ok(HeaderProgress::Complete { length, version }) => {
+                match parse(version, &input[..length]) {
+                    Err(error) => error,
+                    Ok(header) => panic!("expected rejection, got {header:?}"),
+                }
+            }
             Ok(HeaderProgress::Incomplete(_)) => panic!("expected rejection, got Incomplete"),
         }
     }
@@ -673,7 +682,7 @@ mod tests {
             }
             assert!(matches!(
                 inspect(&input).unwrap(),
-                HeaderProgress::Complete(length) if length == input.len()
+                HeaderProgress::Complete { length, .. } if length == input.len()
             ));
         }
         // A trailing CR may still turn into the terminator.
@@ -686,7 +695,13 @@ mod tests {
         let ffff = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
         let mut longest = format!("PROXY UNKNOWN {ffff} {ffff} 65535 65535\r\n").into_bytes();
         assert_eq!(longest.len(), 107);
-        assert_eq!(inspect(&longest).unwrap(), HeaderProgress::Complete(107));
+        assert_eq!(
+            inspect(&longest).unwrap(),
+            HeaderProgress::Complete {
+                length: 107,
+                version: ProxyVersion::V1,
+            }
+        );
         longest.truncate(106);
         assert_eq!(inspect(&longest).unwrap(), HeaderProgress::Incomplete(107));
         longest.resize(107, b'x');
@@ -715,7 +730,10 @@ mod tests {
         // Bytes after the header are not part of it: they stay in the socket.
         assert_eq!(
             inspect(b"PROXY UNKNOWN\r\nEXTRA").unwrap(),
-            HeaderProgress::Complete(15)
+            HeaderProgress::Complete {
+                length: 15,
+                version: ProxyVersion::V1,
+            }
         );
     }
 
@@ -904,7 +922,7 @@ mod tests {
         // A version 1 binary header is rejected without waiting for its body.
         let (addr, server) = accept_with_proxy(trust_localhost()).await;
         let mut client = connect(addr).await;
-        let mut input = V2_SIGNATURE.to_vec();
+        let mut input = v2::PROTOCOL_PREFIX.to_vec();
         input.extend_from_slice(&[0x11, 0x11, 0xff, 0xff]);
         client.write_all(&input).await.unwrap();
         assert_closed_without_reply(&mut client).await;
