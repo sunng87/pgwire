@@ -181,11 +181,7 @@ async fn read_header(socket: &mut TcpStream) -> Result<ProxyHeader, ProxyProtoco
                 socket
                     .read_exact(&mut peek_buf[..length - consumed])
                     .await?;
-                let header = &header[..length];
-                return match version {
-                    ProxyVersion::V1 => parse_v1(header),
-                    ProxyVersion::V2 => parse_v2(header),
-                };
+                return parse(version, &header[..length]);
             }
             HeaderProgress::Incomplete(min_length) => {
                 // All of it belongs to the header: consume it.
@@ -278,6 +274,13 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 
 fn invalid(reason: impl Into<String>) -> ProxyProtocolErrorReason {
     ProxyProtocolErrorReason::InvalidHeader(reason.into())
+}
+
+fn parse(version: ProxyVersion, buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
+    match version {
+        ProxyVersion::V1 => parse_v1(buf),
+        ProxyVersion::V2 => parse_v2(buf),
+    }
 }
 
 /// Parses a complete version 1 line, CRLF included.
@@ -500,13 +503,6 @@ mod tests {
 
     fn trust_localhost() -> ProxyProtocolConfig {
         ProxyProtocolConfig::new(["127.0.0.1/32".parse().unwrap()])
-    }
-
-    fn parse(version: ProxyVersion, bytes: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
-        match version {
-            ProxyVersion::V1 => parse_v1(bytes),
-            ProxyVersion::V2 => parse_v2(bytes),
-        }
     }
 
     /// Parses a complete header the way `read_header` does.

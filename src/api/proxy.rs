@@ -85,11 +85,6 @@ impl ProxyHeader {
             .find(|tlv| tlv.kind == kind)
             .map(|tlv| tlv.value.as_ref())
     }
-
-    /// Returns all TLVs with the given [`ProxyTlv`] type, in wire order.
-    pub fn find_tlvs(&self, kind: u8) -> impl Iterator<Item = &ProxyTlv> {
-        self.tlvs.iter().filter(move |tlv| tlv.kind == kind)
-    }
 }
 
 impl fmt::Display for ProxyHeader {
