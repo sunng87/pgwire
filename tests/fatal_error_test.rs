@@ -1,7 +1,7 @@
 //! Connection termination after fatal errors, cancel requests, and client shutdown.
 
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -236,10 +236,6 @@ impl CancelHandler for RecordingCancelHandler {
         sleep(Duration::from_millis(25)).await;
         self.0.store(true, Ordering::Relaxed);
     }
-
-    async fn on_client_disconnect(&self, _: CancelRequest) {
-        panic!("a CancelRequest was reported as a disconnect");
-    }
 }
 
 impl PgWireServerHandlers for RecordingCancelHandler {
@@ -259,12 +255,18 @@ async fn cancel_request_completes_after_client_shuts_down_write_half() {
     assert!(handled.load(Ordering::Relaxed), "CancelRequest was dropped");
 }
 
-/// Waits for the cancellation callback before returning a query error.
+/// Opts in to cancellation on disconnect, then waits for the cancellation
+/// callback before returning a query error.
 #[derive(Clone, Default)]
-struct CancelAwareProcessor(Arc<PendingQuery>);
+struct CancelAwareProcessor {
+    query: Arc<PendingQuery>,
+    /// Opt in only once `PendingQuery::opt_in` is notified.
+    opt_in_on_signal: bool,
+}
 
 #[derive(Default)]
 struct PendingQuery {
+    opt_in: Notify,
     row_stream_polled: Notify,
     cancel_requested: Notify,
     cancel_observed: Notify,
@@ -280,8 +282,13 @@ impl SimpleQueryHandler for CancelAwareProcessor {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let query = self.0.clone();
+        let query = self.query.clone();
         assert!(query.backend_key.set(client.pid_and_secret_key()).is_ok());
+        assert!(!client.cancel_on_disconnect());
+        if self.opt_in_on_signal {
+            query.opt_in.notified().await;
+        }
+        client.set_cancel_on_disconnect(true);
         Ok(vec![Response::Query(QueryResponse::new(
             Arc::new(vec![]),
             stream::once(async move {
@@ -297,17 +304,14 @@ impl SimpleQueryHandler for CancelAwareProcessor {
 
 #[async_trait]
 impl CancelHandler for CancelAwareProcessor {
-    async fn on_cancel_request(&self, _: CancelRequest) {
-        panic!("a disconnect was reported as a CancelRequest");
-    }
-
-    async fn on_client_disconnect(&self, request: CancelRequest) {
-        let (pid, key) = self.0.backend_key.get().unwrap();
+    async fn on_cancel_request(&self, request: CancelRequest) {
+        let query = &self.query;
+        let (pid, key) = query.backend_key.get().unwrap();
         assert_eq!(request.pid, *pid);
         assert!(request.secret_key.eq_value(key));
-        self.0.cancel_requested.notify_one();
-        self.0.cancel_observed.notified().await;
-        self.0.cancel_completed.notify_one();
+        query.cancel_requested.notify_one();
+        query.cancel_observed.notified().await;
+        query.cancel_completed.notify_one();
     }
 }
 
@@ -345,12 +349,19 @@ async fn assert_write_shutdown_lets_dispatch_finish(
     send(&mut client, &Query::new("SELECT 1".to_owned())).await;
     timeout(
         Duration::from_secs(5),
-        processor.0.row_stream_polled.notified(),
+        processor.query.row_stream_polled.notified(),
     )
     .await
     .expect("the server did not start polling the query results");
 
     client.shutdown().await.unwrap();
+    assert_query_canceled(client, server).await;
+}
+
+async fn assert_query_canceled(
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    server: JoinHandle<std::io::Result<()>>,
+) {
     timeout(Duration::from_secs(5), async {
         while read_message(&mut client).await != b'E' {}
         assert_eq!(read_message(&mut client).await, b'Z');
@@ -360,12 +371,28 @@ async fn assert_write_shutdown_lets_dispatch_finish(
     assert_server_ends(server).await;
 }
 
-/// Records queries and disconnects; "SELECT 1" blocks until released.
+#[tokio::test]
+async fn opt_in_after_write_shutdown_cancels_query() {
+    let processor = CancelAwareProcessor {
+        opt_in_on_signal: true,
+        ..Default::default()
+    };
+    let (mut client, server) = connect(processor.clone()).await;
+    wait_for_startup(&mut client).await;
+    send(&mut client, &Query::new("SELECT 1".to_owned())).await;
+    client.shutdown().await.unwrap();
+    // Lets the server observe the EOF before the query opts in.
+    sleep(Duration::from_millis(25)).await;
+    processor.query.opt_in.notify_one();
+
+    assert_query_canceled(client, server).await;
+}
+
+/// Records queries; "SELECT 1" blocks until released.
 #[derive(Clone, Default)]
 struct PipelineProcessor {
     release_first_query: Arc<Notify>,
     queries: Arc<Mutex<Vec<String>>>,
-    disconnects: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -389,11 +416,7 @@ impl SimpleQueryHandler for PipelineProcessor {
 #[async_trait]
 impl CancelHandler for PipelineProcessor {
     async fn on_cancel_request(&self, _: CancelRequest) {
-        panic!("a disconnect was reported as a CancelRequest");
-    }
-
-    async fn on_client_disconnect(&self, _: CancelRequest) {
-        self.disconnects.fetch_add(1, Ordering::Relaxed);
+        panic!("canceled a query that did not opt in");
     }
 }
 
@@ -440,5 +463,4 @@ async fn assert_pipelined_queries_run(
 
     assert_server_ends(server).await;
     assert_eq!(*processor.queries.lock().unwrap(), QUERIES);
-    assert_eq!(processor.disconnects.load(Ordering::Relaxed), 1);
 }

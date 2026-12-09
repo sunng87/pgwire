@@ -19,10 +19,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   IPv6 addresses are treated as IPv4, in headers and in `trusted_networks`.
   [#503]
 - Server: detect client disconnects (EOF or read error, including a
-  write-half shutdown) while a message is being processed after startup, and
-  notify the new `CancelHandler::on_client_disconnect`. [#496]
-- `DefaultCancelHandler::cancel_on_disconnect` makes the default handler cancel
-  the running query when the client disconnects. It is disabled by default. [#496]
+  write-half shutdown) while a message is being processed after startup. A
+  handler can opt the message in with the new
+  `ClientInfo::set_cancel_on_disconnect`, e.g. for a long-running analytical
+  query, and the server then calls `CancelHandler::on_cancel_request` when the
+  client disconnects. The opt-in is reset before each message. [#496]
 
 ### Changed
 
@@ -31,10 +32,6 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `TcpStream` converts into a `ProxiedTcpStream` without a header. [#503]
 - `PgWireError` has a new variant, `ProxyProtocolError`. Exhaustive matches on
   it need a wildcard arm. [#503]
-- **Breaking:** `CancelHandler` has a new required method,
-  `on_client_disconnect`. Implement it as a no-op to keep the previous
-  behavior, or delegate to `on_cancel_request` to cancel queries of
-  disconnected clients. [#496]
 
 ### Fixed
 

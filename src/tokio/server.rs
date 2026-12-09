@@ -163,6 +163,16 @@ impl<T: 'static, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
     fn proxy_socket_addr(&self) -> Option<std::net::SocketAddr> {
         self.codec().client_info.proxy_socket_addr()
     }
+
+    fn cancel_on_disconnect(&self) -> bool {
+        self.codec().client_info.cancel_on_disconnect()
+    }
+
+    fn set_cancel_on_disconnect(&mut self, enabled: bool) {
+        self.codec_mut()
+            .client_info
+            .set_cancel_on_disconnect(enabled);
+    }
 }
 
 impl<T, S> ClientPortalStore for Framed<T, PgWireMessageServerCodec<S>> {
@@ -616,14 +626,14 @@ async fn probe_disconnect(reader: &mut (impl AsyncRead + Unpin), buffer: &mut By
     !matches!(reader.read_buf(buffer).await, Ok(1..))
 }
 
-/// Dispatches a message, running the disconnect callback concurrently if the
-/// client disconnects first. Returns the dispatch result and whether the client
-/// disconnected.
-async fn dispatch_until_disconnect<T, F>(
+/// Dispatches a message, running the cancel callback concurrently once
+/// `cancel_requested` completes. The callback never runs if the dispatch
+/// finishes first.
+async fn dispatch_with_cancel<T, F>(
     dispatch_message: impl Future<Output = T>,
-    probe_is_disconnected: impl Future<Output = bool>,
-    disconnect_callback: impl FnOnce() -> F,
-) -> (T, bool)
+    cancel_requested: impl Future<Output = ()>,
+    cancel: impl FnOnce() -> F,
+) -> T
 where
     F: Future<Output = ()>,
 {
@@ -632,15 +642,11 @@ where
     // EOF is already readable, before the callback can cancel it.
     select! {
         biased;
-        result = dispatch_message.as_mut() => return (result, false),
-        true = probe_is_disconnected => {}
+        result = dispatch_message.as_mut() => return result,
+        () = cancel_requested => {}
     }
-    let ((), result) = join!(
-        biased;
-        disconnect_callback(),
-        dispatch_message
-    );
-    (result, true)
+    let ((), result) = join!(biased; cancel(), dispatch_message);
+    result
 }
 
 /// Process messages on an already-negotiated socket.
@@ -666,7 +672,7 @@ where
     let error_handler = handlers.error_handler();
     async move {
         let (mut reader, mut read_buffer, mut socket) = split_transport(socket);
-        let mut disconnected = false;
+        let cancel_on_disconnect = socket.codec().client_info.cancel_on_disconnect.clone();
 
         loop {
             let starting_up = matches!(
@@ -700,6 +706,7 @@ where
             };
             let is_cancel_request = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
             let (pid, secret_key) = socket.pid_and_secret_key();
+            cancel_on_disconnect.set(false);
             let dispatch = async {
                 let Err(mut e) = process_message(
                     msg,
@@ -722,17 +729,21 @@ where
                 process_error(&mut socket, e, is_extended_query).await?;
                 Ok::<_, io::Error>(is_fatal)
             };
-            let close = if starting_up || disconnected {
+            let close = if starting_up {
                 dispatch.await?
             } else {
-                let (result, now_disconnected) = dispatch_until_disconnect(
-                    dispatch,
-                    probe_disconnect(&mut reader, &mut read_buffer),
-                    || cancel_handler.on_client_disconnect(CancelRequest::new(pid, secret_key)),
-                )
-                .await;
-                disconnected = now_disconnected;
-                result?
+                // Waiting for the opt-in after the disconnect covers handlers
+                // that enable it only once the message is already running.
+                let cancel_requested = async {
+                    if !probe_disconnect(&mut reader, &mut read_buffer).await {
+                        std::future::pending::<()>().await;
+                    }
+                    cancel_on_disconnect.enabled().await;
+                };
+                dispatch_with_cancel(dispatch, cancel_requested, || {
+                    cancel_handler.on_cancel_request(CancelRequest::new(pid, secret_key))
+                })
+                .await?
             };
             if close || is_cancel_request {
                 break;
@@ -745,7 +756,7 @@ where
 /// Process Unix domain socket connection.
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
-/// See [`CancelHandler::on_client_disconnect`] for disconnects after startup.
+/// See [`ClientInfo::set_cancel_on_disconnect`] for disconnects after startup.
 #[cfg(unix)]
 pub async fn process_socket_unix<H>(unix_socket: UnixStream, handlers: H) -> Result<(), io::Error>
 where
@@ -775,7 +786,7 @@ where
 /// [`ClientInfo::socket_addr`].
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
-/// See [`CancelHandler::on_client_disconnect`] for disconnects after startup.
+/// See [`ClientInfo::set_cancel_on_disconnect`] for disconnects after startup.
 pub async fn process_socket<H>(
     tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
@@ -814,9 +825,9 @@ mod disconnect_tests {
     use tokio::io::{AsyncWriteExt, duplex};
 
     #[tokio::test]
-    async fn ready_disconnect_starts_dispatch_before_callback() {
+    async fn ready_cancel_starts_dispatch_before_callback() {
         let step = std::cell::Cell::new(0);
-        let (result, disconnected) = dispatch_until_disconnect(
+        let result = dispatch_with_cancel(
             async {
                 step.set(1);
                 tokio::task::yield_now().await;
@@ -824,7 +835,7 @@ mod disconnect_tests {
                 step.set(3);
                 "dispatched"
             },
-            std::future::ready(true),
+            std::future::ready(()),
             || async {
                 assert_eq!(step.get(), 1, "callback ran before the dispatch started");
                 step.set(2);
@@ -833,8 +844,18 @@ mod disconnect_tests {
         .await;
 
         assert_eq!(result, "dispatched");
-        assert!(disconnected);
         assert_eq!(step.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn pending_cancel_does_not_block_dispatch() {
+        let result =
+            dispatch_with_cancel(async { "dispatched" }, std::future::pending(), || async {
+                panic!("callback ran without a cancel request")
+            })
+            .await;
+
+        assert_eq!(result, "dispatched");
     }
 
     #[tokio::test]

@@ -190,6 +190,21 @@ pub trait ClientInfo {
     fn proxy_socket_addr(&self) -> Option<SocketAddr> {
         None
     }
+
+    /// Returns whether the message being processed is canceled through the
+    /// [`CancelHandler`](cancel::CancelHandler) if the client disconnects.
+    fn cancel_on_disconnect(&self) -> bool {
+        false
+    }
+
+    /// Opts the message being processed in or out of cancellation through
+    /// [`CancelHandler::on_cancel_request`](cancel::CancelHandler::on_cancel_request)
+    /// when the client disconnects, e.g. for a long-running analytical query.
+    ///
+    /// The server resets this to `false` before processing each message. It can
+    /// be enabled after the disconnect is detected, while the message is still
+    /// being processed. The default implementation ignores it.
+    fn set_cancel_on_disconnect(&mut self, _enabled: bool) {}
 }
 
 /// Client Portal Store
@@ -242,6 +257,8 @@ pub struct DefaultClient<S> {
     pub proxy: Option<ProxyHeader>,
     /// The address of the proxy (the TCP peer) when `proxy` is set.
     pub proxy_socket_addr: Option<SocketAddr>,
+    /// See [`ClientInfo::set_cancel_on_disconnect`].
+    pub(crate) cancel_on_disconnect: Arc<cancel::CancelOnDisconnect>,
 }
 
 impl<S> ClientInfo for DefaultClient<S> {
@@ -314,6 +331,14 @@ impl<S> ClientInfo for DefaultClient<S> {
     fn proxy_socket_addr(&self) -> Option<SocketAddr> {
         self.proxy_socket_addr
     }
+
+    fn cancel_on_disconnect(&self) -> bool {
+        self.cancel_on_disconnect.is_enabled()
+    }
+
+    fn set_cancel_on_disconnect(&mut self, enabled: bool) {
+        self.cancel_on_disconnect.set(enabled);
+    }
 }
 
 impl<S> DefaultClient<S> {
@@ -335,6 +360,7 @@ impl<S> DefaultClient<S> {
             session_extensions: SessionExtensions::new(),
             proxy: None,
             proxy_socket_addr: None,
+            cancel_on_disconnect: Arc::default(),
         }
     }
 }
@@ -639,8 +665,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::cancel::CancelHandler;
-    use crate::messages::cancel::CancelRequest;
     use std::sync::RwLock;
 
     #[test]
@@ -708,32 +732,6 @@ mod tests {
         }
 
         assert!(!manager.cancel(42, &key).await);
-    }
-
-    async fn default_cancel_handler_disconnect_cancels_query(cancel_on_disconnect: bool) -> bool {
-        let manager = Arc::new(ConnectionManager::new());
-        let key = SecretKey::I32(7);
-        let (handle, _guard) = manager.register(1, key.clone());
-        let mut handler = cancel::DefaultCancelHandler::new(manager);
-        if cancel_on_disconnect {
-            handler = handler.cancel_on_disconnect();
-        }
-
-        let mut rx = handle.start_query().await;
-        handler
-            .on_client_disconnect(CancelRequest::new(1, key))
-            .await;
-        rx.try_recv() == Ok(Some(()))
-    }
-
-    #[tokio::test]
-    async fn default_cancel_handler_ignores_client_disconnect() {
-        assert!(!default_cancel_handler_disconnect_cancels_query(false).await);
-    }
-
-    #[tokio::test]
-    async fn default_cancel_handler_cancels_on_client_disconnect_when_enabled() {
-        assert!(default_cancel_handler_disconnect_cancels_query(true).await);
     }
 
     #[tokio::test]
