@@ -4,15 +4,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::BytesMut;
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, join};
 #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 use rustls_pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::select;
 use tokio::time::{Duration, Sleep, sleep};
-use tokio::{join, select};
 #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 use tokio_rustls::server::TlsStream;
 use tokio_util::codec::{Decoder, Encoder, Framed, FramedParts};
@@ -89,7 +89,7 @@ impl<S> Encoder<PgWireBackendMessage> for PgWireMessageServerCodec<S> {
     }
 }
 
-impl<T: 'static, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
+impl<T, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
     fn socket_addr(&self) -> std::net::SocketAddr {
         self.codec().client_info.socket_addr
     }
@@ -618,12 +618,13 @@ async fn next_frontend_message<S>(
     }
 }
 
-/// Checks for EOF or a read error until a frontend byte is available.
-async fn probe_disconnect(reader: &mut (impl AsyncRead + Unpin), buffer: &mut BytesMut) -> bool {
-    if !buffer.is_empty() {
-        return false;
+/// Completes on EOF or a read error. Pends forever once a frontend byte is
+/// buffered, since disconnect detection is deferred until it is processed.
+async fn disconnected(reader: &mut (impl AsyncRead + Unpin), buffer: &mut BytesMut) {
+    if buffer.is_empty() && !matches!(reader.read_buf(buffer).await, Ok(1..)) {
+        return;
     }
-    !matches!(reader.read_buf(buffer).await, Ok(1..))
+    std::future::pending().await
 }
 
 /// Dispatches a message, running the cancel callback concurrently once
@@ -645,7 +646,7 @@ where
         result = dispatch_message.as_mut() => return result,
         () = cancel_requested => {}
     }
-    let ((), result) = join!(biased; cancel(), dispatch_message);
+    let ((), result) = join!(cancel(), dispatch_message);
     result
 }
 
@@ -729,22 +730,16 @@ where
                 process_error(&mut socket, e, is_extended_query).await?;
                 Ok::<_, io::Error>(is_fatal)
             };
-            let close = if starting_up {
-                dispatch.await?
-            } else {
-                // Waiting for the opt-in after the disconnect covers handlers
-                // that enable it only once the message is already running.
-                let cancel_requested = async {
-                    if !probe_disconnect(&mut reader, &mut read_buffer).await {
-                        std::future::pending::<()>().await;
-                    }
-                    cancel_on_disconnect.enabled().await;
-                };
-                dispatch_with_cancel(dispatch, cancel_requested, || {
-                    cancel_handler.on_cancel_request(CancelRequest::new(pid, secret_key))
-                })
-                .await?
+            // Waiting for the opt-in after the disconnect covers handlers
+            // that enable it only once the message is already running.
+            let cancel_requested = async {
+                disconnected(&mut reader, &mut read_buffer).await;
+                cancel_on_disconnect.enabled().await;
             };
+            let close = dispatch_with_cancel(dispatch, cancel_requested, || {
+                cancel_handler.on_cancel_request(CancelRequest::new(pid, secret_key))
+            })
+            .await?;
             if close || is_cancel_request {
                 break;
             }
@@ -756,7 +751,7 @@ where
 /// Process Unix domain socket connection.
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
-/// See [`ClientInfo::set_cancel_on_disconnect`] for disconnects after startup.
+/// See [`ClientInfo::set_cancel_on_disconnect`] to cancel a message on disconnect.
 #[cfg(unix)]
 pub async fn process_socket_unix<H>(unix_socket: UnixStream, handlers: H) -> Result<(), io::Error>
 where
@@ -786,7 +781,7 @@ where
 /// [`ClientInfo::socket_addr`].
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
-/// See [`ClientInfo::set_cancel_on_disconnect`] for disconnects after startup.
+/// See [`ClientInfo::set_cancel_on_disconnect`] to cancel a message on disconnect.
 pub async fn process_socket<H>(
     tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
@@ -822,6 +817,7 @@ where
 #[cfg(test)]
 mod disconnect_tests {
     use super::*;
+    use futures::FutureExt;
     use tokio::io::{AsyncWriteExt, duplex};
 
     #[tokio::test]
@@ -859,17 +855,29 @@ mod disconnect_tests {
     }
 
     #[tokio::test]
-    async fn disconnect_probe_keeps_read_bytes_and_skips_buffered_input() {
+    async fn disconnected_keeps_read_bytes_and_skips_buffered_input() {
         let (mut sender, mut reader) = duplex(2);
         let mut buffer = BytesMut::new();
         sender.write_all(&[1, 2]).await.unwrap();
         drop(sender);
 
-        assert!(!probe_disconnect(&mut reader, &mut buffer).await);
+        assert!(
+            disconnected(&mut reader, &mut buffer)
+                .now_or_never()
+                .is_none()
+        );
         assert_eq!(&buffer[..], &[1, 2]);
-        assert!(!probe_disconnect(&mut reader, &mut buffer).await);
+        assert!(
+            disconnected(&mut reader, &mut buffer)
+                .now_or_never()
+                .is_none()
+        );
         buffer.clear();
-        assert!(probe_disconnect(&mut reader, &mut buffer).await);
+        assert!(
+            disconnected(&mut reader, &mut buffer)
+                .now_or_never()
+                .is_some()
+        );
     }
 }
 

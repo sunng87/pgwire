@@ -17,7 +17,7 @@ bytes = "1.1.0"
 thiserror = "2"
 smol_str = "0.3.2"
 ## api
-tokio = { version = "1.46", features = [
+tokio = { version = "1.19", features = [
   "net",
   "rt",
   "io-util",
@@ -130,7 +130,7 @@ _bundled = ["rusqlite/bundled"]
 
 [dev-dependencies]
 chrono-tz = "0.10"
-tokio = { version = "1.46", features = [
+tokio = { version = "1.19", features = [
   "rt-multi-thread",
   "net",
   "macros",
