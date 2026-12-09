@@ -85,6 +85,11 @@ impl<S> Encoder<PgWireBackendMessage> for PgWireMessageServerCodec<S> {
         item: PgWireBackendMessage,
         dst: &mut bytes::BytesMut,
     ) -> Result<(), Self::Error> {
+        // Every ReadyForQuery is encoded here, so the opt-in ends with the
+        // query cycle, see `ClientInfo::set_cancel_on_disconnect`.
+        if matches!(item, PgWireBackendMessage::ReadyForQuery(_)) {
+            self.client_info.set_cancel_on_disconnect(false);
+        }
         item.encode(dst).map_err(Into::into)
     }
 }
@@ -707,7 +712,6 @@ where
             };
             let is_cancel_request = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
             let (pid, secret_key) = socket.pid_and_secret_key();
-            cancel_on_disconnect.set(false);
             let dispatch = async {
                 let Err(mut e) = process_message(
                     msg,
@@ -731,7 +735,7 @@ where
                 Ok::<_, io::Error>(is_fatal)
             };
             // Waiting for the opt-in after the disconnect covers handlers
-            // that enable it only once the message is already running.
+            // that enable it only once the query is already running.
             let cancel_requested = async {
                 disconnected(&mut reader, &mut read_buffer).await;
                 cancel_on_disconnect.enabled().await;
@@ -751,7 +755,7 @@ where
 /// Process Unix domain socket connection.
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
-/// See [`ClientInfo::set_cancel_on_disconnect`] to cancel a message on disconnect.
+/// See [`ClientInfo::set_cancel_on_disconnect`] to cancel a query on disconnect.
 #[cfg(unix)]
 pub async fn process_socket_unix<H>(unix_socket: UnixStream, handlers: H) -> Result<(), io::Error>
 where
@@ -781,7 +785,7 @@ where
 /// [`ClientInfo::socket_addr`].
 ///
 /// A read error or EOF, including a write-half shutdown, ends the session.
-/// See [`ClientInfo::set_cancel_on_disconnect`] to cancel a message on disconnect.
+/// See [`ClientInfo::set_cancel_on_disconnect`] to cancel a query on disconnect.
 pub async fn process_socket<H>(
     tcp_socket: impl Into<ProxiedTcpStream>,
     tls_acceptor: Option<crate::tokio::TlsAcceptor>,
@@ -817,6 +821,7 @@ where
 #[cfg(test)]
 mod disconnect_tests {
     use super::*;
+    use crate::messages::response::CommandComplete;
     use futures::FutureExt;
     use tokio::io::{AsyncWriteExt, duplex};
 
@@ -878,6 +883,26 @@ mod disconnect_tests {
                 .now_or_never()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn ready_for_query_resets_cancel_on_disconnect() {
+        let client_info = DefaultClient::new(([127, 0, 0, 1], 0).into(), false);
+        let mut codec = PgWireMessageServerCodec::<()>::new(client_info);
+        let mut dst = BytesMut::new();
+        codec.client_info.set_cancel_on_disconnect(true);
+
+        let complete = CommandComplete::new("SELECT 1".to_owned());
+        codec
+            .encode(PgWireBackendMessage::CommandComplete(complete), &mut dst)
+            .unwrap();
+        assert!(codec.client_info.cancel_on_disconnect());
+
+        let ready = ReadyForQuery::new(TransactionStatus::Idle);
+        codec
+            .encode(PgWireBackendMessage::ReadyForQuery(ready), &mut dst)
+            .unwrap();
+        assert!(!codec.client_info.cancel_on_disconnect());
     }
 }
 

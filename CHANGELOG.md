@@ -19,11 +19,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   IPv6 addresses are treated as IPv4, in headers and in `trusted_networks`.
   [#503]
 - Server: detect client disconnects (EOF or read error, including a
-  write-half shutdown) while a message is being processed after startup. A
-  handler can opt the message in with the new
-  `ClientInfo::set_cancel_on_disconnect`, e.g. for a long-running analytical
-  query, and the server then calls `CancelHandler::on_cancel_request` when the
-  client disconnects. The opt-in is reset before each message. [#496]
+  write-half shutdown) while a message is being processed. A handler can opt
+  the current query in with the new `ClientInfo::set_cancel_on_disconnect`,
+  e.g. for a long-running analytical query, and the server then calls
+  `CancelHandler::on_cancel_request` when the client disconnects. The opt-in
+  is reset once the server sends `ReadyForQuery`. [#496]
 
 ### Changed
 
@@ -36,7 +36,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `DefaultClient::client_certificates` now returns the TLS client certificate
-  chain captured during negotiation instead of always returning `None`. [#496]
+  chain captured during negotiation. [#496]
 
 ## [0.43.0] - 2026-12-05
 

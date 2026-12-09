@@ -191,19 +191,21 @@ pub trait ClientInfo {
         None
     }
 
-    /// Returns whether the message being processed is canceled through the
+    /// Returns whether the current query is canceled through the
     /// [`CancelHandler`](cancel::CancelHandler) if the client disconnects.
     fn cancel_on_disconnect(&self) -> bool {
         false
     }
 
-    /// Opts the message being processed in or out of cancellation through
+    /// Opts the current query in or out of cancellation through
     /// [`CancelHandler::on_cancel_request`](cancel::CancelHandler::on_cancel_request)
     /// when the client disconnects, e.g. for a long-running analytical query.
     ///
-    /// The server resets this to `false` before processing each message. It can
-    /// be enabled after the disconnect is detected, while the message is still
-    /// being processed. The default implementation ignores it.
+    /// The server resets this to `false` when it sends `ReadyForQuery`, so the
+    /// opt-in lasts until the query's results are complete: across every
+    /// `Execute` of a suspended portal up to `Sync`, and across a whole `COPY`.
+    /// It can be enabled after the disconnect is detected, while the query is
+    /// still being processed. The default implementation ignores it.
     fn set_cancel_on_disconnect(&mut self, _enabled: bool) {}
 }
 
