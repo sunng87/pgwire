@@ -793,6 +793,17 @@ mod tests {
         assert!(config.is_trusted(parse_addr("[2001:db8::1]:40000")));
         assert!(!config.is_trusted(parse_addr("10.1.2.3:40000")));
         assert!(!config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")));
+
+        // Such a range is its prefix, not the address it is written with:
+        // `::ffff:127.0.0.1/0` is `::/0` and `::ffff:0:0/80` is `::/80`.
+        let config = ProxyProtocolConfig::new(["::ffff:127.0.0.1/0".parse().unwrap()]);
+        assert!(config.is_trusted(parse_addr("[2001:db8::1]:40000")));
+        assert!(config.is_trusted(parse_addr("[::1]:40000")));
+        assert!(!config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")));
+        let config = ProxyProtocolConfig::new(["::ffff:0:0/80".parse().unwrap()]);
+        assert!(config.is_trusted(parse_addr("[::1]:40000")));
+        assert!(!config.is_trusted(parse_addr("[2001:db8::1]:40000")));
+        assert!(!config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")))
     }
 
     // ---------- reader ----------
