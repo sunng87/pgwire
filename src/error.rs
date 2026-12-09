@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::io::Error as IOError;
+use std::net::SocketAddr;
 use thiserror::Error;
 
 use crate::messages::response::{ErrorResponse, NoticeResponse};
@@ -95,8 +96,32 @@ pub enum PgWireError {
     #[error(transparent)]
     ApiError(#[from] Box<dyn std::error::Error + Send + Sync>),
 
+    #[error(transparent)]
+    ProxyProtocolError(#[from] ProxyProtocolErrorReason),
+
     #[error("User provided error: {0}")]
     UserError(Box<ErrorInfo>),
+}
+
+/// Why a connection was rejected on a PROXY protocol listener. Nothing is sent
+/// to the client; the socket is dropped.
+#[derive(Debug, Error)]
+pub enum ProxyProtocolErrorReason {
+    /// The peer is not in `trusted_networks`.
+    #[error(
+        "PROXY protocol connection rejected from untrusted address {0}: add it to \
+         `trusted_networks` if it is a trusted proxy"
+    )]
+    UntrustedAddress(SocketAddr),
+    /// The header is missing, malformed or not strictly conformant.
+    #[error("invalid PROXY protocol header: {0}")]
+    InvalidHeader(String),
+    /// No complete header arrived within `header_timeout`.
+    #[error("timed out waiting for a complete PROXY protocol header")]
+    Timeout,
+    /// Socket error, or EOF before a complete header.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 impl From<PgWireError> for IOError {
@@ -362,7 +387,8 @@ impl PgWireError {
             | PgWireError::InvalidOauthMessage(_)
             | PgWireError::OAuthAuthenticationFailed(_)
             | PgWireError::OAuthValidationError(_)
-            | PgWireError::OauthAuthzIdError(_) => SEVERITY_FATAL,
+            | PgWireError::OauthAuthzIdError(_)
+            | PgWireError::ProxyProtocolError(_) => SEVERITY_FATAL,
             PgWireError::PortalNotFound(_)
             | PgWireError::PortalNotStarted
             | PgWireError::StatementNotFound(_)
@@ -404,7 +430,8 @@ impl PgWireError {
             | PgWireError::InvalidSecretKey
             | PgWireError::InvalidOauthMessage(_)
             | PgWireError::OAuthAuthenticationFailed(_)
-            | PgWireError::OAuthValidationError(_) => "08P01",
+            | PgWireError::OAuthValidationError(_)
+            | PgWireError::ProxyProtocolError(_) => "08P01",
             PgWireError::FailedToCoercePasswordMessage
             | PgWireError::InvalidSASLState
             | PgWireError::PortalNotStarted

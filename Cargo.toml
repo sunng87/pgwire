@@ -63,6 +63,10 @@ postgis = { version = "0.9", optional = true }
 ## config
 percent-encoding = { version = "2.0", optional = true }
 
+## proxy protocol
+ppp = { version = "2.3", optional = true }
+ipnet = { version = "2", optional = true }
+
 [features]
 default = ["server-api-aws-lc-rs", "pg-ext-types"]
 pg-ext-types = ["pg-type-rust-decimal", "pg-type-serde-json"]
@@ -93,6 +97,8 @@ server-api = [
   "dep:postgres-types",
   "dep:serde_json",
   "dep:pg_interval",
+  "dep:ppp",
+  "dep:ipnet",
 ]
 simple-oidc-validator = [
   "dep:jsonwebtoken",
@@ -157,6 +163,10 @@ members = [
 
 [[example]]
 name = "server"
+required-features = ["server-api-aws-lc-rs"]
+
+[[example]]
+name = "proxy_protocol"
 required-features = ["server-api-aws-lc-rs"]
 
 [[example]]

@@ -21,12 +21,12 @@ use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
     CopyEncoder, CopyResponse, DataRowEncoder, DescribePortalResponse, DescribeResponse,
-    DescribeStatementResponse, FieldInfo, QueryResponse, Response, Tag,
+    DescribeStatementResponse, FieldFormat, FieldInfo, QueryResponse, Response, Tag,
 };
 use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
 use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
 use pgwire::error::PgWireResult;
-use pgwire::tokio::process_socket;
+use pgwire::tokio::{ensure_proxy_protocol, process_socket, ProxyProtocolConfig};
 
 const ITERATIONS: usize = 4096;
 #[derive(Debug)]
@@ -81,12 +81,46 @@ impl DummyDatabase {
 
 #[async_trait]
 impl SimpleQueryHandler for DummyDatabase {
-    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
         println!("simple query: {:?}", query);
-        if query.starts_with("SELECT") {
+        if query.starts_with("SELECT conninfo") {
+            // The connection as the server sees it, for integration tests.
+            let schema = Arc::new(vec![
+                FieldInfo::new(
+                    "client_addr".into(),
+                    None,
+                    None,
+                    Type::TEXT,
+                    FieldFormat::Text,
+                ),
+                FieldInfo::new(
+                    "proxy_addr".into(),
+                    None,
+                    None,
+                    Type::TEXT,
+                    FieldFormat::Text,
+                ),
+                FieldInfo::new(
+                    "proxy_header".into(),
+                    None,
+                    None,
+                    Type::TEXT,
+                    FieldFormat::Text,
+                ),
+            ]);
+            let mut encoder = DataRowEncoder::new(schema.clone());
+            encoder.encode_field(&Some(client.socket_addr().to_string()))?;
+            encoder.encode_field(&client.proxy_socket_addr().map(|a| a.to_string()))?;
+            encoder.encode_field(&client.proxy_header().map(|h| h.to_string()))?;
+            let row = encoder.take_row();
+            return Ok(vec![Response::Query(QueryResponse::new(
+                schema,
+                Box::pin(stream::iter(vec![Ok(row)])),
+            ))]);
+        } else if query.starts_with("SELECT") {
             let schema = Arc::new(self.schema(&Format::UnifiedText));
             let schema_ref = schema.clone();
             let data = vec![
@@ -362,17 +396,38 @@ fn setup_tls() -> Result<TlsAcceptor, IOError> {
 pub async fn main() {
     let factory = Arc::new(DummyDatabaseFactory(Arc::new(DummyDatabase::default())));
 
-    let server_addr = "127.0.0.1:5432";
     let tls_acceptor = setup_tls().unwrap();
+
+    let server_addr = "127.0.0.1:5432";
     let listener = TcpListener::bind(server_addr).await.unwrap();
     println!("Listening to {}", server_addr);
+    let direct_tls = tls_acceptor.clone();
+    let direct_factory = factory.clone();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls_acceptor = direct_tls.clone();
+            let factory = direct_factory.clone();
+            tokio::spawn(async move { process_socket(socket, Some(tls_acceptor), factory).await });
+        }
+    });
+
+    // Only proxies may connect here, and they must speak the PROXY protocol.
+    let proxy_config = Arc::new(ProxyProtocolConfig::new(["127.0.0.1/32".parse().unwrap()]));
+    let proxy_addr = "127.0.0.1:5433";
+    let listener = TcpListener::bind(proxy_addr).await.unwrap();
+    println!("Listening to {} (PROXY protocol)", proxy_addr);
     loop {
-        let incoming_socket = listener.accept().await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
         let tls_acceptor_ref = tls_acceptor.clone();
         let factory_ref = factory.clone();
-
+        let proxy_config = proxy_config.clone();
         tokio::spawn(async move {
-            process_socket(incoming_socket.0, Some(tls_acceptor_ref), factory_ref).await
+            let socket = match ensure_proxy_protocol(socket, &proxy_config).await {
+                Ok(socket) => socket,
+                Err(error) => return eprintln!("PROXY protocol rejected: {error}"),
+            };
+            let _ = process_socket(socket, Some(tls_acceptor_ref), factory_ref).await;
         });
     }
 }

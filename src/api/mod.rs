@@ -17,6 +17,7 @@ use crate::error::PgWireError;
 use crate::messages::ProtocolVersion;
 use crate::messages::response::TransactionStatus;
 use crate::messages::startup::SecretKey;
+use proxy::ProxyHeader;
 
 /// Authentication handlers for the startup phase.
 pub mod auth;
@@ -29,6 +30,8 @@ pub mod client;
 pub mod copy;
 /// Portal management for the extended query protocol.
 pub mod portal;
+/// PROXY protocol header data types.
+pub mod proxy;
 /// Simple and extended query handlers.
 pub mod query;
 /// Query result encoding and formatting.
@@ -128,7 +131,8 @@ impl SessionExtensions {
 // TODO: add oauth scope and issuer
 /// Describe a client information holder
 pub trait ClientInfo {
-    /// Returns the client's socket address.
+    /// Returns the client's address: the one forwarded in a PROXY protocol
+    /// header when there is one, otherwise the TCP peer.
     fn socket_addr(&self) -> SocketAddr;
 
     /// Returns whether the connection is secured (TLS).
@@ -174,6 +178,18 @@ pub trait ClientInfo {
     /// Returns the client TLS certificates, if available.
     #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
     fn client_certificates<'a>(&self) -> Option<&[CertificateDer<'a>]>;
+
+    /// The PROXY protocol header, if the connection was accepted through
+    /// `pgwire::tokio::ensure_proxy_protocol`.
+    fn proxy_header(&self) -> Option<&ProxyHeader> {
+        None
+    }
+
+    /// The proxy's address (the TCP peer) for PROXY protocol connections;
+    /// `Some` even when the header carries no client address.
+    fn proxy_socket_addr(&self) -> Option<SocketAddr> {
+        None
+    }
 }
 
 /// Client Portal Store
@@ -198,7 +214,7 @@ pub const METADATA_APPLICATION_NAME: &str = "application_name";
 #[non_exhaustive]
 #[derive(Debug)]
 pub struct DefaultClient<S> {
-    /// The client's socket address.
+    /// The client's address, see [`ClientInfo::socket_addr`].
     pub socket_addr: SocketAddr,
     /// Whether the connection is secured with TLS.
     pub is_secure: bool,
@@ -219,6 +235,10 @@ pub struct DefaultClient<S> {
     pub portal_store: store::MemPortalStore<S>,
     /// Per-session typed extension store.
     pub session_extensions: SessionExtensions,
+    /// The PROXY protocol header received from a trusted proxy, if any.
+    pub proxy: Option<ProxyHeader>,
+    /// The address of the proxy (the TCP peer) when `proxy` is set.
+    pub proxy_socket_addr: Option<SocketAddr>,
 }
 
 impl<S> ClientInfo for DefaultClient<S> {
@@ -283,6 +303,14 @@ impl<S> ClientInfo for DefaultClient<S> {
     fn client_certificates<'a>(&self) -> Option<&[CertificateDer<'a>]> {
         None
     }
+
+    fn proxy_header(&self) -> Option<&ProxyHeader> {
+        self.proxy.as_ref()
+    }
+
+    fn proxy_socket_addr(&self) -> Option<SocketAddr> {
+        self.proxy_socket_addr
+    }
 }
 
 impl<S> DefaultClient<S> {
@@ -300,6 +328,8 @@ impl<S> DefaultClient<S> {
             sni_server_name: None,
             portal_store: store::MemPortalStore::new(),
             session_extensions: SessionExtensions::new(),
+            proxy: None,
+            proxy_socket_addr: None,
         }
     }
 }
