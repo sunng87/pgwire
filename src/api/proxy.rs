@@ -68,8 +68,8 @@ pub struct ProxyHeader {
     pub version: ProxyVersion,
     /// Whether the proxy relayed a client connection or connected on its own behalf.
     pub command: ProxyCommand,
-    /// Client address from the header; `None` for `UNKNOWN`, `LOCAL` and
-    /// unspecified or unsupported address families.
+    /// Client address from the header, IPv4-mapped IPv6 reported as IPv4;
+    /// `None` for `UNKNOWN`, `LOCAL` and unspecified or unsupported families.
     pub client: Option<SocketAddr>,
     /// The address the client connected to, if the header carries one.
     pub destination: Option<SocketAddr>,

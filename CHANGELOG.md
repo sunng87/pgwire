@@ -15,7 +15,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   the client address it carries becomes `ClientInfo::socket_addr()`. The new
   `ClientInfo::proxy_header` and `ClientInfo::proxy_socket_addr` expose the
   rest of the header and the proxy's address. Rejections are reported as
-  `PgWireError::ProxyProtocolError(ProxyProtocolErrorReason)`. [#503]
+  `PgWireError::ProxyProtocolError(ProxyProtocolErrorReason)`; IPv4-mapped
+  IPv6 addresses are treated as IPv4, in headers and in `trusted_networks`.
+  [#503]
 
 ### Changed
 

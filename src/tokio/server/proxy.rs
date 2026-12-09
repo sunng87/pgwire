@@ -22,7 +22,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use ppp::v1;
 use ppp::v2;
 use tokio::io::AsyncReadExt;
@@ -44,8 +44,8 @@ const V2_MIN_LENGTH: usize = v2::PROTOCOL_PREFIX.len() + 4;
 #[derive(Debug, Clone)]
 pub struct ProxyProtocolConfig {
     /// CIDR networks proxies may connect from; other peers are rejected
-    /// unread. Empty rejects everyone. IPv4-mapped IPv6 peers are matched as
-    /// IPv4.
+    /// unread. Empty rejects everyone. IPv4-mapped IPv6 addresses are treated
+    /// as IPv4, here as on the wire.
     pub trusted_networks: Vec<IpNet>,
     /// Time to wait for a complete header. 10 seconds by default.
     pub header_timeout: Duration,
@@ -76,13 +76,10 @@ impl ProxyProtocolConfig {
     }
 
     fn is_trusted(&self, peer: SocketAddr) -> bool {
-        let ip = match peer.ip() {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            ip => ip,
-        };
+        let ip = peer.ip().to_canonical();
         self.trusted_networks
             .iter()
-            .any(|network| network.contains(&ip))
+            .any(|network| canonical_network(network).contains(&ip))
     }
 }
 
@@ -395,15 +392,32 @@ fn parse_v2(buf: &[u8]) -> Result<ProxyHeader, ProxyProtocolErrorReason> {
     })
 }
 
+/// An IPv4-mapped network (`::ffff:a.b.c.d/n`, n >= 96) is the IPv4 network it spells.
+fn canonical_network(network: &IpNet) -> IpNet {
+    match network {
+        IpNet::V6(network) => network
+            .prefix_len()
+            .checked_sub(96)
+            .zip(network.addr().to_ipv4_mapped())
+            .and_then(|(prefix, address)| Ipv4Net::new(address, prefix).ok())
+            .map_or(IpNet::V6(*network), IpNet::V4),
+        IpNet::V4(_) => *network,
+    }
+}
+
 fn tcp_address_pair<A: Into<IpAddr>>(
     source: A,
     source_port: u16,
     destination: A,
     destination_port: u16,
 ) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    // A dual-stack proxy reports IPv4 endpoints as IPv4-mapped IPv6.
     (
-        Some(SocketAddr::new(source.into(), source_port)),
-        Some(SocketAddr::new(destination.into(), destination_port)),
+        Some(SocketAddr::new(source.into().to_canonical(), source_port)),
+        Some(SocketAddr::new(
+            destination.into().to_canonical(),
+            destination_port,
+        )),
     )
 }
 
@@ -586,6 +600,22 @@ mod tests {
         let (_, header) = parse_complete(&v2_header(0x21, 0x21, &tcp6_body()));
         assert_eq!(header.client, Some(parse_addr("[2001:db8::1]:42292")));
         assert_eq!(header.destination, Some(parse_addr("[2001:db8::2]:5433")));
+
+        // A dual-stack proxy reports IPv4 endpoints as IPv4-mapped IPv6: they are IPv4.
+        let (_, header) = parse_complete(&v1_line(
+            "TCP6 ::ffff:198.51.100.7 ::ffff:192.168.30.30 42292 5433",
+        ));
+        assert_eq!(header.client, Some(parse_addr("198.51.100.7:42292")));
+        assert_eq!(header.destination, Some(parse_addr("192.168.30.30:5433")));
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&"::ffff:198.51.100.7".parse::<Ipv6Addr>().unwrap().octets());
+        body.extend_from_slice(&"::ffff:192.168.30.30".parse::<Ipv6Addr>().unwrap().octets());
+        body.extend_from_slice(&42292u16.to_be_bytes());
+        body.extend_from_slice(&5433u16.to_be_bytes());
+        let (_, header) = parse_complete(&v2_header(0x21, 0x21, &body));
+        assert_eq!(header.client, Some(parse_addr("198.51.100.7:42292")));
+        assert_eq!(header.destination, Some(parse_addr("192.168.30.30:5433")));
     }
 
     #[test]
@@ -752,6 +782,17 @@ mod tests {
         // An IPv4 proxy seen through a dual-stack socket is reported as IPv4-mapped IPv6.
         assert!(config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")));
         assert!(!config.is_trusted(parse_addr("[::ffff:192.168.1.1]:40000")));
+
+        // A mapped network is the IPv4 network it spells...
+        let config = ProxyProtocolConfig::new(["::ffff:10.0.0.0/104".parse().unwrap()]);
+        assert!(config.is_trusted(parse_addr("10.1.2.3:40000")));
+        assert!(config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")));
+        assert!(!config.is_trusted(parse_addr("[2001:db8::1]:40000")));
+        // ...while an ordinary IPv6 range matches only IPv6 peers, mapped or not.
+        let config = ProxyProtocolConfig::new(["::/0".parse().unwrap()]);
+        assert!(config.is_trusted(parse_addr("[2001:db8::1]:40000")));
+        assert!(!config.is_trusted(parse_addr("10.1.2.3:40000")));
+        assert!(!config.is_trusted(parse_addr("[::ffff:10.1.2.3]:40000")));
     }
 
     // ---------- reader ----------
