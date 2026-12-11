@@ -39,7 +39,7 @@ hex = { version = "0.4", optional = true }
 ## scram libraries
 base64 = { version = "0.23", optional = true }
 ring = { version = "0.17", optional = true }
-aws-lc-rs = { version = "1.7", optional = true }
+aws-lc-rs = { version = "1.7", optional = true, default-features = false, features = ["aws-lc-sys"] }
 stringprep = { version = "0.1.2", optional = true }
 x509-cert = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 
