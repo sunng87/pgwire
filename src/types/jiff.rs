@@ -45,15 +45,9 @@ macro_rules! impl_jiff_text {
     };
 }
 
-impl_jiff_text!(
-    Date,
-    DATE,
-    DATE_ARRAY,
-    |input, options| input
-        .parse()
-        .or_else(|_| Date::strptime(DateStyle::new(&options.date_style).date_format_str(), input)),
-    |date, options| strtime::format(DateStyle::new(&options.date_style).date_format_str(), *date)
-);
+impl_jiff_text!(Date, DATE, DATE_ARRAY, parse_date, |date, options| {
+    strtime::format(DateStyle::new(&options.date_style).date_format_str(), *date)
+});
 
 impl_jiff_text!(
     Time,
@@ -87,6 +81,16 @@ impl_jiff_text!(
         &timestamp.to_zoned_datetime(TimeZone::UTC)
     )
 );
+
+fn parse_date(input: &str, options: &FormatOptions) -> Result<Date, jiff::Error> {
+    let style = DateStyle::new(&options.date_style);
+    let format = style.date_format_str();
+    input
+        .parse()
+        .or_else(|_| Date::strptime(format, input))
+        // pgjdbc sends dates with a zone offset, e.g. "2024-06-20 +08".
+        .or_else(|_| Date::strptime(format!("{format} %:::z"), input))
+}
 
 fn parse_timestamp(input: &str, options: &FormatOptions) -> Result<Timestamp, jiff::Error> {
     // PostgreSQL's ISO format uses numeric offsets, which Jiff parses directly.
@@ -144,6 +148,30 @@ mod tests {
                 vec![Some(timestamp), None],
                 &options,
             );
+        }
+    }
+
+    #[test]
+    fn parses_date_with_offset() {
+        let date: Date = "2024-06-20".parse().unwrap();
+        let iso = FormatOptions::default();
+        let german = FormatOptions {
+            date_style: "German".into(),
+            ..FormatOptions::default()
+        };
+        for (input, options) in [
+            ("2024-06-20 +08", &iso),
+            ("2024-06-20 +05:30", &iso),
+            ("2024-06-20 -03", &iso),
+            ("20.06.2024 +08", &german),
+        ] {
+            assert_eq!(
+                Date::from_sql_text(&Type::DATE, input.as_bytes(), options).unwrap(),
+                date
+            );
+        }
+        for input in ["2024-06-20 BC", "2024-06-20 +"] {
+            assert!(Date::from_sql_text(&Type::DATE, input.as_bytes(), &iso).is_err());
         }
     }
 
