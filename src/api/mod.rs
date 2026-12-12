@@ -190,6 +190,23 @@ pub trait ClientInfo {
     fn proxy_socket_addr(&self) -> Option<SocketAddr> {
         None
     }
+
+    /// Returns whether the current query is canceled through the
+    /// [`CancelHandler`](cancel::CancelHandler) if the client disconnects.
+    fn cancel_on_disconnect(&self) -> bool {
+        false
+    }
+
+    /// Opts the current query in or out of cancellation through
+    /// [`CancelHandler::on_cancel_request`](cancel::CancelHandler::on_cancel_request)
+    /// when the client disconnects, e.g. for a long-running analytical query.
+    ///
+    /// The server resets this to `false` when it sends `ReadyForQuery`, so the
+    /// opt-in lasts until the query's results are complete: across every
+    /// `Execute` of a suspended portal up to `Sync`, and across a whole `COPY`.
+    /// It can be enabled after the disconnect is detected, while the query is
+    /// still being processed. The default implementation ignores it.
+    fn set_cancel_on_disconnect(&mut self, _enabled: bool) {}
 }
 
 /// Client Portal Store
@@ -231,6 +248,9 @@ pub struct DefaultClient<S> {
     /// The TLS SNI server name, if using TLS.
     #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
     pub sni_server_name: Option<String>,
+    /// The client certificate chain captured during TLS negotiation.
+    #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+    pub peer_certificates: Option<Vec<CertificateDer<'static>>>,
     /// In-memory portal and prepared statement store.
     pub portal_store: store::MemPortalStore<S>,
     /// Per-session typed extension store.
@@ -239,6 +259,8 @@ pub struct DefaultClient<S> {
     pub proxy: Option<ProxyHeader>,
     /// The address of the proxy (the TCP peer) when `proxy` is set.
     pub proxy_socket_addr: Option<SocketAddr>,
+    /// See [`ClientInfo::set_cancel_on_disconnect`].
+    pub(crate) cancel_on_disconnect: Arc<cancel::CancelOnDisconnect>,
 }
 
 impl<S> ClientInfo for DefaultClient<S> {
@@ -301,7 +323,7 @@ impl<S> ClientInfo for DefaultClient<S> {
 
     #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
     fn client_certificates<'a>(&self) -> Option<&[CertificateDer<'a>]> {
-        None
+        self.peer_certificates.as_deref()
     }
 
     fn proxy_header(&self) -> Option<&ProxyHeader> {
@@ -310,6 +332,14 @@ impl<S> ClientInfo for DefaultClient<S> {
 
     fn proxy_socket_addr(&self) -> Option<SocketAddr> {
         self.proxy_socket_addr
+    }
+
+    fn cancel_on_disconnect(&self) -> bool {
+        self.cancel_on_disconnect.is_enabled()
+    }
+
+    fn set_cancel_on_disconnect(&mut self, enabled: bool) {
+        self.cancel_on_disconnect.set(enabled);
     }
 }
 
@@ -326,10 +356,13 @@ impl<S> DefaultClient<S> {
             metadata: HashMap::new(),
             #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
             sni_server_name: None,
+            #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+            peer_certificates: None,
             portal_store: store::MemPortalStore::new(),
             session_extensions: SessionExtensions::new(),
             proxy: None,
             proxy_socket_addr: None,
+            cancel_on_disconnect: Arc::default(),
         }
     }
 }
