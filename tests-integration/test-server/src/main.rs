@@ -9,6 +9,7 @@ use futures::{stream, StreamExt};
 use rust_decimal::Decimal;
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
@@ -382,7 +383,9 @@ fn setup_tls() -> Result<TlsAcceptor, IOError> {
     let key = PrivateKeyDer::from_pem_reader(File::open("../../examples/ssl/server.key")?)
         .map_err(|err| IOError::new(ErrorKind::InvalidData, err))?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| IOError::new(ErrorKind::InvalidInput, err))?
         .with_no_client_auth()
         .with_single_cert(cert, key)
         .map_err(|err| IOError::new(ErrorKind::InvalidInput, err))?;

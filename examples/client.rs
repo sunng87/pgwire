@@ -8,6 +8,7 @@ use pgwire::api::client::query::DefaultSimpleQueryHandler;
 use pgwire::tokio::client::PgWireClient;
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 fn setup_tls() -> Result<Arc<ClientConfig>, IOError> {
@@ -19,7 +20,9 @@ fn setup_tls() -> Result<Arc<ClientConfig>, IOError> {
 
     roots.add_parsable_certificates(cert);
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| IOError::new(ErrorKind::InvalidInput, err))?
         .with_root_certificates(roots)
         .with_no_client_auth();
 

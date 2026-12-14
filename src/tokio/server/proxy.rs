@@ -1202,9 +1202,7 @@ mod tests {
         use super::*;
         use tokio_rustls::TlsAcceptor;
 
-        use super::super::super::tls_tests::{
-            install_test_crypto_provider, load_test_server_config, make_test_client_connector,
-        };
+        use super::super::super::tls_tests::{load_test_server_config, make_test_client_connector};
 
         /// Serves `process_socket` (TLS) behind `ensure_proxy_protocol`.
         async fn spawn_proxy_server_tls(
@@ -1254,7 +1252,6 @@ mod tests {
 
         #[tokio::test]
         async fn tls_after_the_header_reports_the_client_address_and_own_sni() {
-            install_test_crypto_provider();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let acceptor = TlsAcceptor::from(Arc::new(load_test_server_config().unwrap()));
             let addr =
@@ -1272,7 +1269,6 @@ mod tests {
 
         #[tokio::test]
         async fn authority_tlv_is_the_sni_when_tls_ended_at_the_proxy() {
-            install_test_crypto_provider();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let addr = spawn_proxy_server(RecordingHandlers { seen: seen.clone() }).await;
 
