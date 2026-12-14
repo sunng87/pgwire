@@ -918,12 +918,8 @@ pub(crate) mod tls_tests {
     use tokio_rustls::rustls;
     use tokio_rustls::rustls::crypto::CryptoProvider;
 
-    /// Installs the process-wide default `CryptoProvider` for whichever crypto
-    /// backend this test binary was built with (`_aws-lc-rs` or `_ring`).
-    ///
-    /// The default is install-once and process-global, so several TLS tests in
-    /// this binary race to install it; `Err` just means another test won and is
-    /// ignored.
+    /// Returns a `CryptoProvider` for whichever crypto backend this test binary
+    /// was built with (`_aws-lc-rs` or `_ring`).
     ///
     /// `ring::default_provider()` is deprecated since rustls 0.23.48 purely as an
     /// advisory that *ring* lacks post-quantum key exchange. The `_ring` backend is
@@ -932,15 +928,16 @@ pub(crate) mod tls_tests {
     /// `Ring` secure-random/key-provider types and `SUPPORTED_SIG_ALGS` are
     /// private), so there is nothing to migrate to: the deprecation is suppressed
     /// deliberately rather than obeyed.
-    pub(crate) fn install_test_crypto_provider() {
+    fn test_crypto_provider() -> Arc<CryptoProvider> {
         #[cfg(feature = "_aws-lc-rs")]
-        let _ = CryptoProvider::install_default(
-            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        #[cfg(feature = "_ring")]
+        {
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        }
+        #[cfg(all(feature = "_ring", not(feature = "_aws-lc-rs")))]
         #[allow(deprecated)]
-        let _ =
-            CryptoProvider::install_default(tokio_rustls::rustls::crypto::ring::default_provider());
+        {
+            Arc::new(rustls::crypto::ring::default_provider())
+        }
     }
 
     pub(crate) fn load_test_server_config() -> Result<rustls::ServerConfig, IOError> {
@@ -952,10 +949,12 @@ pub(crate) mod tls_tests {
         let key = PrivateKeyDer::from_pem_reader(File::open("examples/ssl/server.key")?)
             .map_err(|err| IOError::new(ErrorKind::InvalidData, err))?;
 
-        let mut cfg = rustls::ServerConfig::builder()
+        let mut cfg = rustls::ServerConfig::builder_with_provider(test_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            .map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?;
         // ALPN is optional for this test; SNI extraction doesn't depend on it.
         cfg.alpn_protocols = vec![crate::tokio::POSTGRESQL_ALPN_NAME.to_vec()];
         Ok(cfg)
@@ -1012,7 +1011,9 @@ pub(crate) mod tls_tests {
             }
         }
 
-        let mut cfg = rustls::ClientConfig::builder()
+        let mut cfg = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
             .with_no_client_auth();
@@ -1028,10 +1029,6 @@ pub(crate) mod tls_tests {
         use crate::error::PgWireClientError;
         use crate::tokio::client::{ClientSocket, ssl_handshake};
 
-        #[cfg(feature = "_aws-lc-rs")]
-        let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
-        #[cfg(feature = "_ring")]
-        let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let pg = b"postgresql".to_vec();
@@ -1128,8 +1125,6 @@ pub(crate) mod tls_tests {
     async fn server_name_metadata_is_set_from_tls_sni_in_memory() {
         use std::net::SocketAddr;
 
-        install_test_crypto_provider();
-
         // server and client rustls configs
         let server_cfg = Arc::new(load_test_server_config().expect("server config"));
 
@@ -1179,7 +1174,9 @@ pub(crate) mod tls_tests {
             }
         }
 
-        let mut client_cfg = rustls::ClientConfig::builder()
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
             .with_no_client_auth();
@@ -1332,8 +1329,6 @@ pub(crate) mod tls_tests {
     /// the handshake completes; the connection is refused instead.
     #[tokio::test]
     async fn pre_tls_plaintext_is_refused_before_the_tls_handshake() {
-        install_test_crypto_provider();
-
         let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let addr = spawn_recording_server(queries.clone()).await;
 
@@ -1371,8 +1366,6 @@ pub(crate) mod tls_tests {
     /// and Query inside TLS) must keep working.
     #[tokio::test]
     async fn legit_tls_client_startup_and_query_still_works() {
-        install_test_crypto_provider();
-
         let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let addr = spawn_recording_server(queries.clone()).await;
 
