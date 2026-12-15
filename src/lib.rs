@@ -100,6 +100,7 @@
 //!   `Timestamp` (`TIMESTAMPTZ`). Text `TIMESTAMPTZ` output uses UTC; input
 //!   accepts numeric offsets and UTC, not other time zone abbreviations.
 //! - `pg-type-postgis`: enables PostGIS geometry type support.
+//! - `pg-type-uuid`: enables `uuid` 1.x support for `UUID`.
 //!
 //! Until `postgres-types` releases Jiff 1.0 support, projects depending on
 //! this development branch must copy its `postgres-types` patch into their

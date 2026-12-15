@@ -19,6 +19,8 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 #[cfg(feature = "pg-type-serde-json")]
 use serde_json::Value;
+#[cfg(feature = "pg-type-uuid")]
+use uuid::Uuid;
 
 use crate::types::format::FormatOptions;
 use crate::types::format::bytea_output::ByteaOutput;
@@ -393,6 +395,27 @@ impl ToSqlText for Decimal {
         }
 
         write!(out, "{}", self)?;
+        Ok(IsNull::No)
+    }
+}
+
+#[cfg(feature = "pg-type-uuid")]
+impl ToSqlText for Uuid {
+    fn to_sql_text(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+        _format_options: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        if !matches!(*ty, Type::UUID | Type::UUID_ARRAY) {
+            return Err(Box::new(postgres_types::WrongType::new::<Uuid>(ty.clone())));
+        }
+
+        out.put_slice(
+            self.hyphenated()
+                .encode_lower(&mut Uuid::encode_buffer())
+                .as_bytes(),
+        );
         Ok(IsNull::No)
     }
 }

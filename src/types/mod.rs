@@ -371,6 +371,35 @@ mod roundtrip_tests {
         test_roundtrip!(Decimal, decimal3, &Type::NUMERIC);
     }
 
+    #[cfg(feature = "pg-type-uuid")]
+    #[test]
+    fn test_roundtrip_uuid() {
+        use uuid::Uuid;
+
+        let uuid = Uuid::from_u128(0x67e5_5044_10b1_426f_9247_bb68_0e5f_e0c8);
+        test_roundtrip!(Uuid, uuid, &Type::UUID);
+        test_roundtrip!(Uuid, Uuid::nil(), &Type::UUID);
+        test_roundtrip!(
+            Vec<Option<Uuid>>,
+            vec![Some(uuid), None, Some(Uuid::from_u128(u128::MAX))],
+            &Type::UUID_ARRAY
+        );
+
+        let options = FormatOptions::default();
+        let mut buf = BytesMut::new();
+        uuid.to_sql_text(&Type::UUID, &mut buf, &options).unwrap();
+        assert_eq!(&buf[..], b"67e55044-10b1-426f-9247-bb680e5fe0c8");
+        assert_eq!(
+            Uuid::from_sql_text(
+                &Type::UUID,
+                b"{67E55044-10B1-426F-9247-BB680E5FE0C8}",
+                &options
+            )
+            .unwrap(),
+            uuid
+        );
+    }
+
     #[cfg(feature = "pg-type-serde-json")]
     #[test]
     fn test_roundtrip_json() {

@@ -9,6 +9,8 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Add the `pg-type-uuid` feature: text format `FromSqlText` and `ToSqlText`
+  support for `uuid::Uuid`, plus binary support through `postgres-types`.
 - Support the HAProxy PROXY protocol (versions 1 and 2) on the server side.
   `ensure_proxy_protocol` reads and strictly validates the header a trusted
   proxy prepends to a connection, from configured trusted networks only, and

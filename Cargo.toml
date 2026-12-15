@@ -53,6 +53,7 @@ postgres-types = { version = "0.2", features = ["array-impls"], optional = true 
 chrono = { version = "0.4", features = ["std"], optional = true }
 jiff = { version = "1.0", default-features = false, features = ["std"], optional = true }
 rust_decimal = { version = "1.35", features = ["db-postgres"], optional = true }
+uuid = { version = "1.2", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 pg_interval = { version = "0.6", optional = true }
@@ -123,6 +124,7 @@ client-api-aws-lc-rs = ["client-api", "_aws-lc-rs", "dep:rustls-pki-types"]
 pg-type-chrono = ["dep:chrono", "postgres-types/with-chrono-0_4"]
 pg-type-jiff = ["dep:jiff", "postgres-types/with-jiff-1"]
 pg-type-rust-decimal = ["dep:rust_decimal"]
+pg-type-uuid = ["dep:uuid", "postgres-types/with-uuid-1"]
 pg-type-serde-json = ["dep:serde", "dep:serde_json", "postgres-types/with-serde_json-1"]
 pg-type-postgis = ["dep:postgis"]
 _sqlite = []
