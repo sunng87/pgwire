@@ -15,6 +15,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 #[cfg(feature = "pg-type-serde-json")]
 use serde_json::Value;
+#[cfg(feature = "pg-type-uuid")]
+use uuid::Uuid;
 
 use crate::types::format::{
     FormatOptions, interval_style::IntervalStyle, string::parse_string_postgres,
@@ -145,6 +147,17 @@ impl<'a> FromSqlText<'a> for Decimal {
         Self: Sized,
     {
         Decimal::from_str_exact(to_str(input)?).map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "pg-type-uuid")]
+impl<'a> FromSqlText<'a> for Uuid {
+    fn from_sql_text(
+        _ty: &Type,
+        input: &[u8],
+        _format_options: &FormatOptions,
+    ) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        Uuid::try_parse_ascii(input).map_err(Into::into)
     }
 }
 

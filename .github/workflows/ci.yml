@@ -30,7 +30,7 @@ jobs:
         components: clippy
         override: true
     - name: Lint default
-      run: cargo clippy --all-targets --features pg-type-postgis -- -D warnings
+      run: cargo clippy --all-targets -- -D warnings
     - name: Lint minimal
       run: cargo clippy --all-targets --no-default-features -- -D warnings
     - name: Lint server-api without tls
@@ -39,6 +39,8 @@ jobs:
       run: cargo clippy --all-targets --no-default-features --features server-api-ring -- -D warnings
     - name: Lint client api
       run: cargo clippy --all-targets --features client-api-aws-lc-rs -- -D warnings
+    - name: Lint with optional types
+      run: cargo clippy --all-targets --no-default-features --features server-api,pg-type-postgis,pg-type-chrono,pg-type-jiff,pg-type-uuid -- -D warnings
 
   test:
     name: Test
@@ -55,13 +57,13 @@ jobs:
         override: true
     - name: Build and run tests on default feature set
       if: runner.os != 'Windows'
-      run: cargo test --features pg-type-postgis
+      run: cargo test
     - name: Run tests on minimal feature set
       run: cargo test --no-default-features
     - name: Run tests without tls
       run: cargo test --no-default-features --features server-api
-    - name: Run tests with optional date and time types
-      run: cargo test --lib --no-default-features --features server-api,pg-type-chrono,pg-type-jiff
+    - name: Run tests with optional types
+      run: cargo test --lib --no-default-features --features server-api,pg-type-postgis,pg-type-chrono,pg-type-jiff,pg-type-uuid
     - name: Run tests on additional ring feature set
       run: cargo test --no-default-features --features server-api-ring
     - name: Run tests for client api
