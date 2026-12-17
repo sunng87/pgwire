@@ -188,7 +188,8 @@ fn build_user_store() -> UserStore {
     // verifier, never the password
     let salt = b"0123456789abcdef".to_vec();
     let iterations = 4096;
-    let salted_password = gen_salted_password("scram_password", &salt, iterations);
+    let salted_password =
+        gen_salted_password("scram_password", &salt, iterations).expect("fixed iteration count");
     let verifier = ScramSecret::verifier_from_salted_password(salt, salted_password, iterations);
 
     let mut scram_verifiers = HashMap::new();

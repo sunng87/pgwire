@@ -34,7 +34,7 @@ impl AuthSource for DummyAuthDB {
         let password = "pencil";
         let salt = random_salt();
 
-        let hash_password = gen_salted_password(password, salt.as_ref(), ITERATIONS);
+        let hash_password = gen_salted_password(password, salt.as_ref(), ITERATIONS)?;
         Ok(Password::new(Some(salt), hash_password))
     }
 }

@@ -34,6 +34,21 @@ use ring::{digest, hmac, pbkdf2};
 /// Default SCRAM iteration count.
 pub const SCRAM_ITERATIONS: usize = 4096;
 
+/// Maximum SCRAM iteration count supported by this crate.
+///
+/// The iteration count is chosen by the server: it is stored with the
+/// verifier and sent in the server-first message, and the client has to run
+/// PBKDF2 for that many rounds before it can answer. One bound applies in
+/// both directions: the client-side authenticator rejects a server-first
+/// message above it (an unbounded value lets a malicious or compromised
+/// server, or an active intermediary on a connection without TLS, stall the
+/// client for as long as it likes), and [`gen_salted_password`] refuses to
+/// derive with a count above it, so a server built with pgwire never
+/// advertises a count its own client would refuse. PostgreSQL's default is
+/// 4096 rounds; the value matches the cap PgBouncer introduced in 1.26.0
+/// (CVE-2026-6669).
+pub const MAX_SCRAM_ITERATIONS: usize = 1_000_000;
+
 /// SCRAM credential material used to authenticate a client.
 ///
 /// Servers that know (or can compute) the client's salted password use
@@ -250,12 +265,27 @@ where
 ///
 /// This is a helper function for `AuthSource` implementation if passwords are
 /// stored in cleartext.
-pub fn gen_salted_password(password: &str, salt: &[u8], iters: usize) -> Vec<u8> {
+///
+/// Returns [`PgWireError::InvalidScramMessage`] unless `iters` is in
+/// `1..=MAX_SCRAM_ITERATIONS`: the same bound the client-side authenticator
+/// enforces on counts received from a server, so a count derived here is
+/// always one a pgwire client accepts.
+pub fn gen_salted_password(password: &str, salt: &[u8], iters: usize) -> PgWireResult<Vec<u8>> {
+    let iterations = u32::try_from(iters)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .filter(|iterations| iterations.get() as usize <= MAX_SCRAM_ITERATIONS)
+        .ok_or_else(|| {
+            PgWireError::InvalidScramMessage(format!(
+                "SCRAM iteration count must be in 1..={MAX_SCRAM_ITERATIONS}, got {iters}"
+            ))
+        })?;
+
     // according to postgres doc, if we failed to normalize password, use
     // original password instead of throwing error
     let normalized_pass = stringprep::saslprep(password).unwrap_or(Cow::Borrowed(password));
     let pass_bytes = normalized_pass.as_ref().as_bytes();
-    hi(pass_bytes, salt, iters)
+    Ok(hi(pass_bytes, salt, iterations))
 }
 
 /// Generates a random nonce for SCRAM authentication.
@@ -652,11 +682,40 @@ mod client {
 
     impl ScramClientAuthWaitingForServerFirst {
         /// Reacts on server first message reply and build the client final message
+        ///
+        /// The server-first message is untrusted input: its nonce must extend
+        /// the client nonce sent in the client-first message (RFC 5802
+        /// section 5.1), and its iteration count must not exceed
+        /// [`MAX_SCRAM_ITERATIONS`]. Violations are reported as
+        /// [`PgWireClientError::ScramError`].
         pub fn build_client_final(
             &self,
             server_first_message: &[u8],
         ) -> PgWireClientResult<(String, ScramClientAuthWaitingForServerFinal)> {
             let server_first_message = ServerFirst::from_str(decode_str(server_first_message)?)?;
+
+            // RFC 5802 section 5.1: the server nonce is the client nonce
+            // followed by the server's own part. A server that does not echo
+            // our nonce is not taking part in this exchange; libpq rejects
+            // this as well.
+            let client_nonce = &self.client_first_message_bare.nonce;
+            if !server_first_message.nonce.starts_with(client_nonce)
+                || server_first_message.nonce.len() == client_nonce.len()
+            {
+                return Err(PgWireClientError::ScramError(
+                    "Server nonce does not extend the client nonce".to_owned(),
+                ));
+            }
+
+            // The iteration count is the server's choice and the client pays
+            // for it with one PBKDF2 run on the connecting task; refuse
+            // values that would stall the connection for minutes.
+            if server_first_message.iteration_count > MAX_SCRAM_ITERATIONS {
+                return Err(PgWireClientError::ScramError(format!(
+                    "SCRAM iteration count {} exceeds the maximum of {MAX_SCRAM_ITERATIONS}",
+                    server_first_message.iteration_count
+                )));
+            }
 
             let channel_binding = compute_channel_binding(None, &self.channel_binding);
             let raw = format!("c={channel_binding},r={}", server_first_message.nonce);
@@ -672,7 +731,7 @@ mod client {
                     PgWireClientError::ScramError(format!("Invalid salt base64 encoding: {e}"))
                 })?,
                 server_first_message.iteration_count,
-            );
+            )?;
             let client_proof = compute_client_proof(
                 &salted_password,
                 &self.client_first_message_bare,
@@ -944,6 +1003,11 @@ impl FromStr for ServerFirst {
         let Ok(iteration_count) = iteration_count.parse() else {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
         };
+        // RFC 5802 defines `posit-number` without `0`, and a count of 0 is
+        // undefined for PBKDF2 anyway.
+        if iteration_count == 0 {
+            return Err(PgWireError::InvalidScramMessage(s.to_owned()));
+        }
 
         Ok(Self {
             nonce: nonce.to_owned(),
@@ -1094,12 +1158,12 @@ impl<'a> ScamMessageChunker<'a> {
     }
 }
 
-fn hi(normalized_password: &[u8], salt: &[u8], iterations: usize) -> Vec<u8> {
+fn hi(normalized_password: &[u8], salt: &[u8], iterations: NonZeroU32) -> Vec<u8> {
     let mut buf = [0u8; 32];
 
     pbkdf2::derive(
         pbkdf2::PBKDF2_HMAC_SHA256,
-        NonZeroU32::new(iterations as u32).unwrap(),
+        iterations,
         salt,
         normalized_password,
         &mut buf,
@@ -1318,7 +1382,7 @@ mod tests {
             client_first_message.as_bytes(),
             Password::new(
                 Some(salt.into()),
-                gen_salted_password(password, salt, iterations),
+                gen_salted_password(password, salt, iterations)?,
             ),
         )?;
         let (client_final_message, client) =
@@ -1359,7 +1423,7 @@ mod tests {
         let password = "pencil";
         let salt = b"bar".as_slice();
         let iterations = 12;
-        let salted_password = gen_salted_password(password, salt, iterations);
+        let salted_password = gen_salted_password(password, salt, iterations).unwrap();
 
         let client = ScramClientAuth::new(username.into(), password.into());
         let mut server = ScramServerAuth::new();
@@ -1411,7 +1475,7 @@ mod tests {
         let password = "pencil";
         let salt = b"bar".as_slice();
         let iterations = 12;
-        let salted_password = gen_salted_password(password, salt, iterations);
+        let salted_password = gen_salted_password(password, salt, iterations).unwrap();
 
         let client = ScramClientAuth::new("user".into(), password.into());
         let mut server = ScramServerAuth::new();
@@ -1446,6 +1510,134 @@ mod tests {
             .on_client_final_message(client_final_message.as_bytes())
             .unwrap_err();
         assert!(error.to_string().contains("Nonce mismatch"));
+    }
+
+    // --- server-first validation on the client (RFC 5802 section 5.1) ---------
+
+    #[test]
+    fn test_server_first_rejects_zero_iterations() {
+        // RFC 5802: `iteration-count = "i=" posit-number`, and a count of 0
+        // is undefined for PBKDF2. This used to panic inside `hi()`.
+        assert!(ServerFirst::from_str("r=abc,s=QSXCR+Q6sek8bf92,i=0").is_err());
+    }
+
+    #[test]
+    fn test_gen_salted_password_rejects_out_of_range_iterations() {
+        for iterations in [
+            0usize,
+            MAX_SCRAM_ITERATIONS + 1,
+            u32::MAX as usize + 1,
+            usize::MAX,
+        ] {
+            let error = gen_salted_password("password", b"salt", iterations).unwrap_err();
+            assert!(
+                matches!(error, PgWireError::InvalidScramMessage(ref msg) if msg.contains("iteration count")),
+                "expected iteration count error for {iterations}, got {error:?}"
+            );
+        }
+        // the cap itself is accepted
+        assert!(gen_salted_password("password", b"salt", MAX_SCRAM_ITERATIONS).is_ok());
+    }
+
+    /// A client waiting for the server-first message, together with the
+    /// client nonce it sent.
+    #[cfg(feature = "client-api")]
+    fn client_waiting_for_server_first() -> (ScramClientAuthWaitingForServerFirst, String) {
+        let (client_first, waiting) = ScramClientAuth::new("user".into(), "password".into())
+            .build_client_first()
+            .unwrap();
+        let client_nonce = client_first
+            .split("r=")
+            .nth(1)
+            .expect("client-first carries `r=<nonce>`")
+            .to_owned();
+        (waiting, client_nonce)
+    }
+
+    #[cfg(feature = "client-api")]
+    fn server_first(nonce: &str, iterations: usize) -> Vec<u8> {
+        ServerFirst::new(nonce.to_owned(), "QSXCR+Q6sek8bf92".to_owned(), iterations)
+            .to_string()
+            .into_bytes()
+    }
+
+    #[cfg(feature = "client-api")]
+    fn build_client_final_error(
+        waiting: &ScramClientAuthWaitingForServerFirst,
+        server_first: &[u8],
+    ) -> crate::error::PgWireClientError {
+        waiting
+            .build_client_final(server_first)
+            .map(|_| ())
+            .unwrap_err()
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_client_rejects_iteration_count_above_cap() {
+        // Values that used to stall the client for minutes (unbounded PBKDF2
+        // rounds) or panic (`as u32` truncation to 0 in `hi()`)
+        let (waiting, nonce) = client_waiting_for_server_first();
+        for iterations in [MAX_SCRAM_ITERATIONS + 1, u32::MAX as usize + 1, usize::MAX] {
+            let server_first = server_first(&format!("{nonce}server-part"), iterations);
+            let error = build_client_final_error(&waiting, &server_first);
+            assert!(
+                matches!(error, crate::error::PgWireClientError::ScramError(ref msg) if msg.contains("iteration count")),
+                "expected iteration count error for {iterations}, got {error:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_client_accepts_iteration_count_at_cap() {
+        let (waiting, nonce) = client_waiting_for_server_first();
+        assert!(
+            waiting
+                .build_client_final(&server_first(
+                    &format!("{nonce}server-part"),
+                    MAX_SCRAM_ITERATIONS
+                ))
+                .is_ok()
+        );
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_client_rejects_server_nonce_without_client_prefix() {
+        // RFC 5802 section 5.1: the client verifies that the server nonce
+        // starts with the client nonce it sent. The nonce is what binds the
+        // server-first message to this exchange.
+        let (waiting, _) = client_waiting_for_server_first();
+        let error = build_client_final_error(&waiting, &server_first("foreign-nonce", 4096));
+        assert!(
+            matches!(error, crate::error::PgWireClientError::ScramError(ref msg) if msg.contains("nonce")),
+            "expected nonce error, got {error:?}"
+        );
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_client_rejects_server_nonce_without_server_part() {
+        // The server must append its own nonce; echoing ours back verbatim
+        // contributes no entropy to the exchange.
+        let (waiting, nonce) = client_waiting_for_server_first();
+        let error = build_client_final_error(&waiting, &server_first(&nonce, 4096));
+        assert!(
+            matches!(error, crate::error::PgWireClientError::ScramError(ref msg) if msg.contains("nonce")),
+            "expected nonce error, got {error:?}"
+        );
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_client_accepts_extending_server_nonce() {
+        let (waiting, nonce) = client_waiting_for_server_first();
+        assert!(
+            waiting
+                .build_client_final(&server_first(&format!("{nonce}server-part"), 4096))
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1517,7 +1709,7 @@ mod tests {
             async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
                 Ok(Password::new(
                     Some(b"salt".into()),
-                    gen_salted_password("pencil", b"salt", SCRAM_ITERATIONS),
+                    gen_salted_password("pencil", b"salt", SCRAM_ITERATIONS)?,
                 ))
             }
         }
@@ -1615,7 +1807,7 @@ mod tests {
             async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
                 Ok(Password::new(
                     Some(b"salt".into()),
-                    gen_salted_password("pencil", b"salt", SCRAM_ITERATIONS),
+                    gen_salted_password("pencil", b"salt", SCRAM_ITERATIONS)?,
                 ))
             }
         }
@@ -1700,7 +1892,7 @@ mod tests {
     fn scram_password() -> Password {
         Password::new(
             Some(b"bar".to_vec()),
-            gen_salted_password("pencil", b"bar", 12),
+            gen_salted_password("pencil", b"bar", 12).unwrap(),
         )
     }
 
@@ -1816,7 +2008,7 @@ mod tests {
     fn verifier_secret() -> ScramSecret {
         let salt = b"bar".as_slice();
         let iterations = 12;
-        let salted_password = gen_salted_password("pencil", salt, iterations);
+        let salted_password = gen_salted_password("pencil", salt, iterations).unwrap();
         ScramSecret::verifier_from_salted_password(salt.to_vec(), salted_password, iterations)
     }
 
@@ -1845,7 +2037,7 @@ mod tests {
 
         // build a valid proof from the client's salted password, then
         // apply the tampering function
-        let salted_password = gen_salted_password("pencil", b"bar", 12);
+        let salted_password = gen_salted_password("pencil", b"bar", 12)?;
         let client_key = hmac(&salted_password, b"Client Key");
         let stored_key = h(&client_key);
         let auth_message = format!(

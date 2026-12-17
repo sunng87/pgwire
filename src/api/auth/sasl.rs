@@ -290,7 +290,7 @@ mod tests {
         async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
             Ok(Password::new(
                 Some(SALT.to_vec()),
-                gen_salted_password("password", SALT, ITERATIONS),
+                gen_salted_password("password", SALT, ITERATIONS)?,
             ))
         }
     }
@@ -419,7 +419,7 @@ mod tls_scram_tests {
         async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
             Ok(Password::new(
                 Some(SALT.to_vec()),
-                gen_salted_password("password", SALT, ITERATIONS),
+                gen_salted_password("password", SALT, ITERATIONS)?,
             ))
         }
     }

@@ -886,7 +886,7 @@ mod tests {
                 _login: &LoginInfo,
             ) -> PgWireResult<(crate::api::auth::sasl::scram::ScramSecret, Option<()>)>
             {
-                let salted_password = gen_salted_password(&self.password, SALT, ITERATIONS);
+                let salted_password = gen_salted_password(&self.password, SALT, ITERATIONS)?;
                 Ok((
                     ScramSecret::verifier_from_salted_password(
                         SALT.to_vec(),
@@ -1004,7 +1004,7 @@ mod tests {
                 crate::api::auth::sasl::scram::ScramSecret,
                 Option<ScramUser>,
             )> {
-                let salted_password = gen_salted_password("password", SALT, ITERATIONS);
+                let salted_password = gen_salted_password("password", SALT, ITERATIONS)?;
                 Ok((
                     ScramSecret::verifier_from_salted_password(
                         SALT.to_vec(),
