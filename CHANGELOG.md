@@ -26,8 +26,20 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   e.g. for a long-running analytical query, and the server then calls
   `CancelHandler::on_cancel_request` when the client disconnects. The opt-in
   is reset once the server sends `ReadyForQuery`. [#496]
+- `MAX_SCRAM_ITERATIONS`: the upper bound on SCRAM iteration counts in both
+  directions. The client-side authenticator rejects server-first messages
+  above it (1,000,000, matching PgBouncer 1.26.0, CVE-2026-6669): the count is
+  the server's choice and the client pays for it with one PBKDF2 run, so an
+  unbounded value let a malicious server stall the connecting task for
+  minutes. `gen_salted_password` refuses counts above it as well, so a server
+  built with pgwire never advertises a count its own client would refuse.
 
 ### Changed
+
+- `gen_salted_password` returns `PgWireResult<Vec<u8>>` instead of panicking
+  when the iteration count is outside `1..=MAX_SCRAM_ITERATIONS`. Callers
+  implement `AuthSource` and already return `PgWireResult`, so this is a `?`
+  at the call site.
 
 - `process_socket` and `negotiate_tls` take `impl Into<ProxiedTcpStream>`
   instead of `TcpStream`. Existing call sites compile unchanged: a plain
@@ -37,6 +49,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Client: a SCRAM server-first message with `i=0`, or an iteration count that
+  does not fit in a `u32`, panicked the client (`i=4294967296` truncated to
+  `0`); it is now rejected with an error. `ServerFirst` parsing rejects `i=0`
+  per RFC 5802.
+- Client: the SCRAM client now verifies that the server nonce starts with its
+  own client nonce and is extended by the server, as RFC 5802 §5.1 requires
+  (libpq does the same). Previously a server-first message with an unrelated
+  nonce was accepted.
 - `DefaultClient::client_certificates` now returns the TLS client certificate
   chain captured during negotiation. [#496]
 
