@@ -710,50 +710,41 @@ where
                     | PgWireConnectionState::AuthenticationInProgress
             );
             let next_msg = next_frontend_message(&mut reader, socket.codec_mut(), &mut read_buffer);
-            let event = if let Some(copy) = &mut copy_both {
+            let msg = if starting_up {
+                select! {
+                    _ = &mut startup_timeout => None,
+                    msg = next_msg => msg.map(CopyEvent::In),
+                }
+            } else if let Some(copy) = &mut copy_both {
                 copy.next_event(next_msg).await
             } else {
-                let msg = if starting_up {
-                    select! {
-                        _ = &mut startup_timeout => None,
-                        msg = next_msg => msg,
-                    }
-                } else {
-                    next_msg.await
-                };
-                msg.map(CopyEvent::Frontend)
+                next_msg.await.map(CopyEvent::In)
             };
 
-            let Some(event) = event else {
+            let Some(msg) = msg else {
                 break;
             };
             // A Terminate ('X') means the client is disconnecting: the backend
             // must close the connection. Some clients (asyncpg) send Terminate
             // and then block waiting for the server to drop the socket, so
             // ignoring it deadlocks the client's close(); break to drop `socket`.
-            if matches!(
-                event,
-                CopyEvent::Frontend(PgWireFrontendMessage::Terminate(_))
-            ) {
+            if matches!(msg, CopyEvent::In(PgWireFrontendMessage::Terminate(_))) {
                 break;
             }
             let is_extended_query = match socket.state() {
                 PgWireConnectionState::CopyInProgress(extended)
                 | PgWireConnectionState::CopyBothInProgress(extended) => extended,
-                _ => matches!(&event, CopyEvent::Frontend(msg) if msg.is_extended_query()),
+                _ => matches!(&msg, CopyEvent::In(msg) if msg.is_extended_query()),
             };
-            let is_cancel_request = matches!(
-                event,
-                CopyEvent::Frontend(PgWireFrontendMessage::CancelRequest(_))
-            );
+            let is_cancel_request =
+                matches!(msg, CopyEvent::In(PgWireFrontendMessage::CancelRequest(_)));
             let (pid, secret_key) = socket.pid_and_secret_key();
             let dispatch = async {
-                let result = match (event, copy_both.take()) {
-                    (event, Some(copy)) => {
-                        copy.dispatch(event, &mut socket, copy_handler.as_ref())
-                            .await
+                let result = match (msg, copy_both.take()) {
+                    (msg, Some(copy)) => {
+                        copy.dispatch(msg, &mut socket, copy_handler.as_ref()).await
                     }
-                    (CopyEvent::Frontend(msg), None) => process_message(
+                    (CopyEvent::In(msg), None) => process_message(
                         msg,
                         &mut socket,
                         startup_handler.clone(),
@@ -764,7 +755,7 @@ where
                     )
                     .await
                     .and_then(|()| CopyBoth::take(&mut socket)),
-                    (CopyEvent::Output(_), None) => {
+                    (CopyEvent::Out(_), None) => {
                         unreachable!("output without an active COPY BOTH")
                     }
                 };

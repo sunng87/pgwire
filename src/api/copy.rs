@@ -139,8 +139,8 @@ where
 }
 
 pub(crate) enum CopyEvent {
-    Frontend(PgWireFrontendMessage),
-    Output(Option<PgWireResult<CopyData>>),
+    In(PgWireFrontendMessage),
+    Out(Option<PgWireResult<CopyData>>),
 }
 
 /// The socket loop owns the reader, so select an event before dispatching it
@@ -177,8 +177,8 @@ impl CopyBoth {
     ) -> Option<CopyEvent> {
         tokio::select! {
             // Leave any pipelined Sync for the dispatcher after frontend CopyDone.
-            msg = input, if self.reading => msg.map(CopyEvent::Frontend),
-            data = self.output.next(), if self.writing => Some(CopyEvent::Output(data)),
+            msg = input, if self.reading => msg.map(CopyEvent::In),
+            data = self.output.next(), if self.writing => Some(CopyEvent::Out(data)),
         }
     }
 
@@ -196,30 +196,28 @@ impl CopyBoth {
     {
         use PgWireFrontendMessage as Frontend;
         match event {
-            CopyEvent::Frontend(Frontend::CopyData(data)) => {
-                handler.on_copy_data(client, data).await?
-            }
-            CopyEvent::Frontend(Frontend::CopyDone(done)) => {
+            CopyEvent::In(Frontend::CopyData(data)) => handler.on_copy_data(client, data).await?,
+            CopyEvent::In(Frontend::CopyDone(done)) => {
                 handler.on_copy_done(client, done).await?;
                 self.reading = false;
             }
-            CopyEvent::Frontend(Frontend::CopyFail(fail)) => {
+            CopyEvent::In(Frontend::CopyFail(fail)) => {
                 return Err(handler.on_copy_fail(client, fail).await);
             }
-            CopyEvent::Frontend(Frontend::Flush(_) | Frontend::Sync(_)) => {}
-            CopyEvent::Frontend(_) => {
+            CopyEvent::In(Frontend::Flush(_) | Frontend::Sync(_)) => {}
+            CopyEvent::In(_) => {
                 return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                     SEVERITY_ERROR.to_owned(),
                     "08P01".to_owned(),
                     "unexpected message type during COPY BOTH".to_owned(),
                 ))));
             }
-            CopyEvent::Output(Some(data)) => {
+            CopyEvent::Out(Some(data)) => {
                 // Flush each frame: the producer may wait for the peer's reply.
                 client.send(PgWireBackendMessage::CopyData(data?)).await?;
                 self.rows += 1;
             }
-            CopyEvent::Output(None) => {
+            CopyEvent::Out(None) => {
                 client
                     .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
                     .await?;
