@@ -7,9 +7,8 @@
 //!    - `format`: 0 for text, 1 for binary
 //!    - `columns`: number of columns in the table
 //!    - `stream`: empty for CopyIn (data comes from client)
-//! 3. **Client sends data**: Multiple `CopyData` messages
-//!    - Each message triggers `CopyHandler::on_copy_data()` callback
-//!    - Server processes/stores the data
+//! 3. **Client sends data**: Each `CopyData` message triggers `CopyHandler::on_copy_data()`.
+//!    A message may contain multiple rows or only part of a row.
 //! 4. **Completion**:
 //!    - Success: Client sends `CopyDone` → `CopyHandler::on_copy_done()` called
 //!    - Failure: Client sends `CopyFail` → `CopyHandler::on_copy_fail()` called
@@ -96,15 +95,15 @@ impl SimpleQueryHandler for DummyProcessor {
             ];
 
             let mut encoder = CopyEncoder::new_binary(schema.clone());
-            // COPY OUT adds the binary trailer after the stream ends.
-            let copy_stream = stream::iter(data).map(move |r| {
+            let rows = stream::iter(data).map(move |r| {
                 encoder.encode_field(&r.0)?;
                 encoder.encode_field(&r.1)?;
 
                 Ok(encoder.take_copy())
             });
 
-            // copy out
+            // The application supplies the PGCOPY trailer; pgwire sends CopyDone.
+            let copy_stream = rows.chain(stream::iter([Ok(CopyEncoder::finish_copy_binary())]));
             Ok(vec![Response::CopyOut(CopyResponse::new(
                 1, // binary
                 schema.len(),

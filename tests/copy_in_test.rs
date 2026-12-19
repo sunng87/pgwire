@@ -1,5 +1,8 @@
-//! Wire-level regression tests for the COPY IN and COPY BOTH sub-protocols:
+//! Wire-level regression tests for COPY IN, COPY OUT, and COPY BOTH:
 //!
+//! * COPY BOTH exchanges data in both directions and allows either side to
+//!   finish first without closing the other direction,
+//! * binary COPY streams send only the frames supplied by the application,
 //! * an extended-protocol COPY FROM STDIN is terminated by the client's
 //!   Sync after CopyDone; the connection must return to normal operation
 //!   (previously the Sync was swallowed in `CopyInProgress` state and the
@@ -38,7 +41,7 @@ use pgwire::tokio::process_socket;
 
 type SharedChunks = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// Test processor for copy-in and an input-driven copy-both echo stream.
+/// Test processor for COPY IN, binary COPY OUT, and a COPY BOTH echo stream.
 struct CopyInProcessor {
     received: SharedChunks,
 }
@@ -249,8 +252,7 @@ async fn spawn_server() -> (u16, SharedChunks) {
     (port, received)
 }
 
-/// Raw frontend speaking enough of the wire protocol to drive both query
-/// protocols and the copy-in sub-protocol.
+/// Raw frontend supporting simple and extended queries and all three COPY modes.
 struct RawClient {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
@@ -513,7 +515,7 @@ async fn copy_both_exchanges_data_and_half_closes() {
 }
 
 #[tokio::test]
-async fn binary_trailer_is_only_added_to_copy_out() {
+async fn binary_copy_does_not_append_a_trailer() {
     let (port, _) = spawn_server().await;
     let mut client = RawClient::connect(port).await;
     client.expect_ready_for_query().await;
@@ -529,7 +531,7 @@ async fn binary_trailer_is_only_added_to_copy_out() {
 
     client.query("COPY OUT BINARY").await;
     assert_eq!(client.next_message().await.0, b'H');
-    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+    // The application supplied an empty stream, so CopyDone must follow immediately.
     assert_eq!(client.next_message().await.0, b'c');
     assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');

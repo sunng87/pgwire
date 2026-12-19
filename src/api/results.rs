@@ -688,10 +688,8 @@ impl CopyEncoder {
         CopyData::new(self.buffer.split().freeze())
     }
 
-    /// Finish the COPY operation of binary format.
-    ///
-    /// For binary format: returns trailer (-1).
-    /// The server automatically sends this trailer for binary COPY OUT.
+    /// Return the PGCOPY binary trailer (a field count of -1).
+    /// Append this frame to the COPY OUT stream after the last row.
     pub fn finish_copy_binary() -> CopyData {
         CopyData::new(Bytes::from_static(&[0xFF, 0xFF]))
     }
@@ -798,8 +796,8 @@ impl std::fmt::Debug for CopyResponse {
 }
 
 impl CopyResponse {
-    /// Create a copy response. Binary COPY OUT adds a trailer on the wire;
-    /// COPY BOTH forwards the stream's payloads unchanged.
+    /// Create a copy response. No binary trailer is added automatically.
+    /// For a binary table export, end the stream with [`CopyEncoder::finish_copy_binary`].
     pub fn new<S>(format: i8, columns: usize, data_stream: S) -> CopyResponse
     where
         S: Stream<Item = PgWireResult<CopyData>> + Send + Sync + 'static,

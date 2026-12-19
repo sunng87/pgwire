@@ -130,26 +130,24 @@ int main(int argc, char **argv) {
                 PQfinish(conn);
                 exit(1);
             }
-        } else {
-            int16_t marker = ntohs(*(int16_t*)copyData);
-            if (marker == -1) {
-                int16_t trailer = ntohs(*(int16_t*)copyData);
-                if (trailer != -1) {
-                    fprintf(stderr, "Expected trailer (-1), got %d\n", trailer);
-                    PQfreemem(copyData);
-                    PQfinish(conn);
-                    exit(1);
-                }
-            }
+        } else if (rowCount == 4 && (copyLen != 2 || memcmp(copyData, "\xff\xff", 2) != 0)) {
+            fprintf(stderr, "Expected binary COPY trailer after three rows\n");
+            PQfreemem(copyData);
+            PQfinish(conn);
+            exit(1);
         }
         PQfreemem(copyData);
     }
 
     if (copyLen == -1) {
         res = PQgetResult(conn);
-        if (res != NULL) {
+        if (!res || PQresultStatus(res) != PGRES_COMMAND_OK || strcmp(PQcmdStatus(res), "COPY 3") != 0) {
+            fprintf(stderr, "Expected COPY 3 excluding the binary trailer\n");
             PQclear(res);
+            PQfinish(conn);
+            exit(1);
         }
+        PQclear(res);
     } else if (copyLen == -2) {
         fprintf(stderr, "COPY read failed: %s", PQerrorMessage(conn));
         PQfinish(conn);

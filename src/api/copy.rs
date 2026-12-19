@@ -10,7 +10,7 @@ use crate::messages::copy::{
 use crate::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 
 use super::query::send_ready_for_query;
-use super::results::{CopyEncoder, CopyResponse, SendableCopyDataStream, Tag};
+use super::results::{CopyResponse, SendableCopyDataStream, Tag};
 use super::{ClientInfo, PgWireConnectionState};
 
 /// handler for copy messages
@@ -34,7 +34,7 @@ pub trait CopyHandler: Send + Sync {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>;
 
-    /// Called when the client aborts a COPY IN or COPY BOTH operation.
+    /// Called when the client sends `CopyFail` during COPY IN or COPY BOTH.
     async fn on_copy_fail<C>(&self, _client: &mut C, fail: CopyFail) -> PgWireError
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -88,8 +88,9 @@ where
         match copy_data {
             Ok(data) => {
                 if !data.data.is_empty() {
-                    // do not count trailer
-                    if data.data.as_ref() != [0xFF, 0xFF] {
+                    // Forward a caller-supplied binary trailer without counting it as a row.
+                    let is_trailer = format == 1 && data.data.as_ref() == [0xFF, 0xFF];
+                    if !is_trailer {
                         rows += 1;
                     }
                     client.feed(PgWireBackendMessage::CopyData(data)).await?;
@@ -105,14 +106,6 @@ where
         }
     }
 
-    // The binary table trailer belongs to COPY OUT, not duplex payloads.
-    if format == 1 {
-        client
-            .feed(PgWireBackendMessage::CopyData(
-                CopyEncoder::finish_copy_binary(),
-            ))
-            .await?;
-    }
     let copy_done = CopyDone::new();
     client
         .send(PgWireBackendMessage::CopyDone(copy_done))
