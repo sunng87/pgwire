@@ -95,15 +95,14 @@ impl SimpleQueryHandler for DummyProcessor {
             ];
 
             let mut encoder = CopyEncoder::new_binary(schema.clone());
-            let rows = stream::iter(data).map(move |r| {
+            // pgwire appends the binary trailer after the last row.
+            let copy_stream = stream::iter(data).map(move |r| {
                 encoder.encode_field(&r.0)?;
                 encoder.encode_field(&r.1)?;
 
                 Ok(encoder.take_copy())
             });
 
-            // The application supplies the PGCOPY trailer; pgwire sends CopyDone.
-            let copy_stream = rows.chain(stream::iter([Ok(CopyEncoder::finish_copy_binary())]));
             Ok(vec![Response::CopyOut(CopyResponse::new(
                 1, // binary
                 schema.len(),

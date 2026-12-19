@@ -10,7 +10,7 @@ use crate::messages::copy::{
 use crate::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 
 use super::query::send_ready_for_query;
-use super::results::{CopyResponse, SendableCopyDataStream, Tag};
+use super::results::{CopyEncoder, CopyResponse, SendableCopyDataStream, Tag};
 use super::{ClientInfo, PgWireConnectionState};
 
 /// handler for copy messages
@@ -88,11 +88,7 @@ where
         match copy_data {
             Ok(data) => {
                 if !data.data.is_empty() {
-                    // Forward a caller-supplied binary trailer without counting it as a row.
-                    let is_trailer = format == 1 && data.data.as_ref() == [0xFF, 0xFF];
-                    if !is_trailer {
-                        rows += 1;
-                    }
+                    rows += 1;
                     client.feed(PgWireBackendMessage::CopyData(data)).await?;
                 }
             }
@@ -106,6 +102,14 @@ where
         }
     }
 
+    // Append the PGCOPY trailer here, not in CopyResponse, which also serves COPY BOTH.
+    if format == 1 {
+        client
+            .feed(PgWireBackendMessage::CopyData(
+                CopyEncoder::finish_copy_binary(),
+            ))
+            .await?;
+    }
     let copy_done = CopyDone::new();
     client
         .send(PgWireBackendMessage::CopyDone(copy_done))
