@@ -105,7 +105,8 @@ pub trait SimpleQueryHandler: Send + Sync {
             } else {
                 self.do_query(client, &query_string).await
             }?;
-            for r in resp {
+            let mut responses = resp.into_iter();
+            while let Some(r) = responses.next() {
                 match r {
                     Response::EmptyQuery => {
                         client
@@ -140,19 +141,25 @@ pub trait SimpleQueryHandler: Send + Sync {
                         copy::send_copy_out_response(client, result).await?;
                     }
                     Response::CopyBoth(result) => {
+                        // The socket dispatcher drives this exchange after we return.
+                        if responses.len() != 0 {
+                            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                                SEVERITY_ERROR.to_owned(),
+                                "0A000".to_owned(),
+                                "COPY BOTH must be the final query response".to_owned(),
+                            ))));
+                        }
                         copy::send_copy_both_response(client, result).await?;
-                        client.set_state(PgWireConnectionState::CopyInProgress(false));
+                        client.set_transaction_status(transaction_status);
+                        client.set_state(PgWireConnectionState::CopyBothInProgress(false));
+                        return Ok(());
                     }
                 }
             }
         }
 
         if !matches!(client.state(), PgWireConnectionState::CopyInProgress(_)) {
-            // If the client state to `CopyInProgress` it means that a COPY FROM
-            // STDIN / TO STDOUT is now in progress. In this case, we don't want
-            // to send a `ReadyForQuery` message or reset the connection state
-            // back to `ReadyForQuery`. This is the responsibility of of the
-            // `on_copy_done` / `on_copy_fail`.
+            // COPY IN defers ReadyForQuery until CopyDone or CopyFail.
             client.set_state(super::PgWireConnectionState::ReadyForQuery);
             client.set_transaction_status(transaction_status);
             send_ready_for_query(client, transaction_status).await?;
@@ -368,9 +375,9 @@ pub trait ExtendedQueryHandler: Send + Sync {
                     false
                 }
                 Response::CopyBoth(result) => {
-                    client.set_state(PgWireConnectionState::CopyInProgress(true));
                     copy::send_copy_both_response(client, result).await?;
-                    false
+                    client.set_state(PgWireConnectionState::CopyBothInProgress(true));
+                    return Ok(());
                 }
             }
         } else {

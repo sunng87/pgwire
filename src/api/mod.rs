@@ -60,8 +60,10 @@ pub enum PgWireConnectionState {
     ReadyForQuery,
     /// A query is currently being executed.
     QueryInProgress,
-    /// A COPY operation is in progress.
+    /// Receiving COPY IN data. The flag indicates the extended query protocol.
     CopyInProgress(bool),
+    /// Driving COPY BOTH until both directions finish. The flag indicates the extended query protocol.
+    CopyBothInProgress(bool),
     /// Waiting for a Sync message from the client.
     AwaitingSync,
 }
@@ -155,6 +157,16 @@ pub trait ClientInfo {
 
     /// Transitions the connection to a new state.
     fn set_state(&mut self, new_state: PgWireConnectionState);
+
+    /// Output stream handed from the query handler to the duplex dispatcher.
+    /// Only transports that support COPY BOTH need to provide this slot.
+    fn copy_both_stream(
+        &mut self,
+    ) -> Result<&mut Option<results::SendableCopyDataStream>, PgWireError> {
+        Err(PgWireError::ApiError(
+            "transport does not support COPY BOTH".into(),
+        ))
+    }
 
     /// Returns the current transaction status.
     fn transaction_status(&self) -> TransactionStatus;

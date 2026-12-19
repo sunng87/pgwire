@@ -96,7 +96,7 @@ impl SimpleQueryHandler for DummyProcessor {
             ];
 
             let mut encoder = CopyEncoder::new_binary(schema.clone());
-            // we need to chain an empty finish packet
+            // COPY OUT adds the binary trailer after the stream ends.
             let copy_stream = stream::iter(data).map(move |r| {
                 encoder.encode_field(&r.0)?;
                 encoder.encode_field(&r.1)?;
@@ -177,8 +177,7 @@ impl CopyHandler for DummyProcessor {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         use PgWireConnectionState::*;
-        // This is set by the `on_query` implementations while handling a
-        // `CopyIn`/`CopyOut`/`CopyBoth` response.
+        // This example only accepts incoming data for COPY IN.
         assert!(matches!(client.state(), CopyInProgress(_)));
 
         println!("copy failed: {:?}", fail);
