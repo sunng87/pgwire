@@ -19,8 +19,9 @@ use tokio_util::codec::{Decoder, Encoder, Framed, FramedParts};
 
 use crate::api::auth::StartupHandler;
 use crate::api::cancel::CancelHandler;
-use crate::api::copy::CopyHandler;
+use crate::api::copy::{CopyBoth, CopyEvent, CopyHandler};
 use crate::api::query::{ExtendedQueryHandler, SimpleQueryHandler, send_ready_for_query};
+use crate::api::results::SendableCopyDataStream;
 use crate::api::{
     ClientInfo, ClientPortalStore, DefaultClient, ErrorHandler, PgWireConnectionState,
     PgWireServerHandlers,
@@ -42,11 +43,23 @@ const STARTUP_TIMEOUT_MILLIS: u64 = 60_000;
 
 /// Codec for encoding and decoding PostgreSQL wire protocol messages on the server side.
 #[non_exhaustive]
-#[derive(Debug, new)]
+#[derive(new)]
 pub struct PgWireMessageServerCodec<S> {
     pub client_info: DefaultClient<S>,
     #[new(default)]
     decode_context: DecodeContext,
+    #[new(default)]
+    copy_both_stream: Option<SendableCopyDataStream>,
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for PgWireMessageServerCodec<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWireMessageServerCodec")
+            .field("client_info", &self.client_info)
+            .field("decode_context", &self.decode_context)
+            .field("has_copy_both_stream", &self.copy_both_stream.is_some())
+            .finish()
+    }
 }
 
 impl<S> Decoder for PgWireMessageServerCodec<S> {
@@ -126,7 +139,16 @@ impl<T, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
     }
 
     fn set_state(&mut self, new_state: PgWireConnectionState) {
-        self.codec_mut().client_info.set_state(new_state);
+        let codec = self.codec_mut();
+        if !matches!(new_state, PgWireConnectionState::CopyBothInProgress(_)) {
+            // A query hook may fail after setting up COPY BOTH but before dispatch.
+            codec.copy_both_stream = None;
+        }
+        codec.client_info.set_state(new_state);
+    }
+
+    fn copy_both_stream(&mut self) -> PgWireResult<&mut Option<SendableCopyDataStream>> {
+        Ok(&mut self.codec_mut().copy_both_stream)
     }
 
     fn metadata(&self) -> &std::collections::HashMap<String, String> {
@@ -679,6 +701,7 @@ where
     async move {
         let (mut reader, mut read_buffer, mut socket) = split_transport(socket);
         let cancel_on_disconnect = socket.codec().client_info.cancel_on_disconnect.clone();
+        let mut copy_both: Option<CopyBoth> = None;
 
         loop {
             let starting_up = matches!(
@@ -690,10 +713,12 @@ where
             let msg = if starting_up {
                 select! {
                     _ = &mut startup_timeout => None,
-                    msg = next_msg => msg,
+                    msg = next_msg => msg.map(CopyEvent::In),
                 }
+            } else if let Some(copy) = &mut copy_both {
+                copy.next_event(next_msg).await
             } else {
-                next_msg.await
+                next_msg.await.map(CopyEvent::In)
             };
 
             let Some(msg) = msg else {
@@ -703,28 +728,43 @@ where
             // must close the connection. Some clients (asyncpg) send Terminate
             // and then block waiting for the server to drop the socket, so
             // ignoring it deadlocks the client's close(); break to drop `socket`.
-            if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
+            if matches!(msg, CopyEvent::In(PgWireFrontendMessage::Terminate(_))) {
                 break;
             }
             let is_extended_query = match socket.state() {
-                PgWireConnectionState::CopyInProgress(is_extended_query) => is_extended_query,
-                _ => msg.is_extended_query(),
+                PgWireConnectionState::CopyInProgress(extended)
+                | PgWireConnectionState::CopyBothInProgress(extended) => extended,
+                _ => matches!(&msg, CopyEvent::In(msg) if msg.is_extended_query()),
             };
-            let is_cancel_request = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
+            let is_cancel_request =
+                matches!(msg, CopyEvent::In(PgWireFrontendMessage::CancelRequest(_)));
             let (pid, secret_key) = socket.pid_and_secret_key();
             let dispatch = async {
-                let Err(mut e) = process_message(
-                    msg,
-                    &mut socket,
-                    startup_handler.clone(),
-                    simple_query_handler.clone(),
-                    extended_query_handler.clone(),
-                    copy_handler.clone(),
-                    cancel_handler.clone(),
-                )
-                .await
-                else {
-                    return Ok(false);
+                let result = match (msg, copy_both.take()) {
+                    (msg, Some(copy)) => {
+                        copy.dispatch(msg, &mut socket, copy_handler.as_ref()).await
+                    }
+                    (CopyEvent::In(msg), None) => process_message(
+                        msg,
+                        &mut socket,
+                        startup_handler.clone(),
+                        simple_query_handler.clone(),
+                        extended_query_handler.clone(),
+                        copy_handler.clone(),
+                        cancel_handler.clone(),
+                    )
+                    .await
+                    .and_then(|()| CopyBoth::take(&mut socket)),
+                    (CopyEvent::Out(_), None) => {
+                        unreachable!("output without an active COPY BOTH")
+                    }
+                };
+                let mut e = match result {
+                    Ok(next) => {
+                        copy_both = next;
+                        return Ok(false);
+                    }
+                    Err(e) => e,
                 };
                 error_handler.on_error(&socket, &mut e);
                 // A FATAL error ends the session, as in PostgreSQL. Closing

@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use futures::{Stream, StreamExt, future, stream};
+use futures::Stream;
 use postgres_types::{IsNull, Oid, ToSql, Type};
 
 use crate::error::{ErrorInfo, PgWireError, PgWireResult};
@@ -265,8 +265,8 @@ pub(crate) fn into_row_description(fields: &[FieldInfo]) -> RowDescription {
 /// Type alias for a boxed, pinned, sendable stream of data rows.
 pub type SendableRowStream = Pin<Box<dyn Stream<Item = PgWireResult<DataRow>> + Send>>;
 
-/// Type alias for a boxed, pinned, sendable stream of copy data.
-pub type SendableCopyDataStream = Pin<Box<dyn Stream<Item = PgWireResult<CopyData>> + Send>>;
+/// COPY streams must be `Send + Sync` so the connection can hold them during COPY BOTH.
+pub type SendableCopyDataStream = Pin<Box<dyn Stream<Item = PgWireResult<CopyData>> + Send + Sync>>;
 
 /// Response containing row data for a SELECT-style query.
 #[non_exhaustive]
@@ -688,11 +688,8 @@ impl CopyEncoder {
         CopyData::new(self.buffer.split().freeze())
     }
 
-    /// Finish the COPY operation of binary format.
-    ///
-    /// For binary format: returns trailer (-1).
-    /// Note that this trailer is automatically appended to stream if you use
-    /// `CopyResponse` API.
+    /// Return the PGCOPY binary trailer (a field count of -1).
+    /// The server sends this automatically for binary COPY OUT.
     pub fn finish_copy_binary() -> CopyData {
         CopyData::new(Bytes::from_static(&[0xFF, 0xFF]))
     }
@@ -799,26 +796,16 @@ impl std::fmt::Debug for CopyResponse {
 }
 
 impl CopyResponse {
-    /// Create a new copy response. Binary format automatically appends a trailer.
+    /// Create a copy response. The server appends the binary trailer for COPY OUT
+    /// only. COPY BOTH forwards the stream's payloads unchanged.
     pub fn new<S>(format: i8, columns: usize, data_stream: S) -> CopyResponse
     where
-        S: Stream<Item = PgWireResult<CopyData>> + Send + 'static,
+        S: Stream<Item = PgWireResult<CopyData>> + Send + Sync + 'static,
     {
-        if format == 1 {
-            let data_stream = data_stream.chain(stream::once(future::ready(Ok(
-                CopyEncoder::finish_copy_binary(),
-            ))));
-            CopyResponse {
-                format,
-                columns,
-                data_stream: Box::pin(data_stream),
-            }
-        } else {
-            CopyResponse {
-                format,
-                columns,
-                data_stream: Box::pin(data_stream),
-            }
+        CopyResponse {
+            format,
+            columns,
+            data_stream: Box::pin(data_stream),
         }
     }
 
@@ -843,7 +830,9 @@ impl CopyResponse {
 /// * TransactionEnd: indicate previous statement just ended a transaction
 /// * CopyIn: response for a copy-in request
 /// * CopyOut: response for a copy-out request
-/// * CopuBoth: response for a copy-both request
+/// * CopyBoth: starts a bidirectional copy exchange. In a simple query it must
+///   be the last response. The output stream supplies server data while
+///   [`super::copy::CopyHandler`] receives client data.
 #[derive(Debug)]
 pub enum Response {
     EmptyQuery,
