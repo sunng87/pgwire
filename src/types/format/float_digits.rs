@@ -127,12 +127,13 @@ fn format_float<F: PgFloat>(value: F, extra_float_digits: i8) -> SmolStr {
 /// The shortest digits that read back as `value`, as PostgreSQL's `d2s.c` /
 /// `f2s.c` choose them.
 ///
-/// Both are Ryu, but PostgreSQL builds it without `STRICTLY_SHORTEST`, so a
-/// decimal lying exactly halfway between two floats is never chosen, even
-/// though `strtod` would read it back correctly by rounding ties to even. The
-/// ryu crate does choose such a decimal (e.g. `1e23`, `5e22`, float4
-/// `1.5e10`), so in that case search for the shortest decimal strictly
-/// between the halfway points instead.
+/// Both are Ryu, but PostgreSQL sets `STRICTLY_SHORTEST` to 0 in
+/// `src/common/ryu_common.h`, so a decimal lying exactly halfway between two
+/// floats is never chosen: reading it back would rely on the reader rounding
+/// ties to even, which PostgreSQL avoids for portability. The ryu crate does
+/// choose such a decimal when the significand is even (e.g. `1e23`, `5e22`,
+/// float4 `1.5e10`), so in that case search for the shortest decimal
+/// strictly between the halfway points instead.
 fn shortest_digits<F: PgFloat>(value: F) -> (bool, Vec<u8>, i32) {
     let mut buffer = ryu::Buffer::new();
     let (negative, digits, exp) = decompose(buffer.format_finite(value));
