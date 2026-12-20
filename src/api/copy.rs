@@ -2,12 +2,14 @@ use async_trait::async_trait;
 use futures::sink::{Sink, SinkExt};
 use futures::stream::StreamExt;
 use std::fmt::Debug;
+use std::future::poll_fn;
+use std::task::{Context, Poll};
 
 use crate::error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR};
 use crate::messages::copy::{
     CopyBothResponse, CopyData, CopyDone, CopyFail, CopyInResponse, CopyOutResponse,
 };
-use crate::messages::{PgWireBackendMessage, PgWireFrontendMessage};
+use crate::messages::{Message, PgWireBackendMessage, PgWireFrontendMessage};
 
 use super::query::send_ready_for_query;
 use super::results::{CopyEncoder, CopyResponse, SendableCopyDataStream, Tag};
@@ -140,9 +142,17 @@ where
     Ok(resp.data_stream)
 }
 
+// Yield to the input side after a burst of small frames or one write buffer.
+// The last frame may cross the byte threshold; never split a CopyData message.
+const COPY_BATCH_FRAMES: usize = 128;
+const COPY_BATCH_BYTES: usize = 8 * 1024;
+
 pub(crate) enum CopyEvent {
     In(PgWireFrontendMessage),
-    Out(Option<PgWireResult<CopyData>>),
+    Out {
+        batch: Vec<PgWireResult<CopyData>>,
+        done: bool,
+    },
 }
 
 /// A COPY BOTH exchange. Each direction can finish independently.
@@ -179,22 +189,48 @@ impl CopyBothState {
         &mut self,
         input: impl Future<Output = Option<PgWireFrontendMessage>>,
     ) -> Option<CopyEvent> {
-        let event = if let Some(output) = &mut self.output {
-            tokio::select! {
-                msg = input => CopyEvent::In(msg?),
-                data = output.next() => CopyEvent::Out(data),
+        tokio::select! {
+            msg = input => {
+                let msg = msg?;
+                if matches!(msg, PgWireFrontendMessage::CopyDone(_)) {
+                    self.reading = false;
+                }
+                Some(CopyEvent::In(msg))
             }
-        } else {
-            CopyEvent::In(input.await?)
-        };
-        // Update the state before releasing the borrow for the handler's &mut client.
-        match &event {
-            CopyEvent::In(PgWireFrontendMessage::CopyDone(_)) => self.reading = false,
-            CopyEvent::Out(None) => self.output = None,
-            CopyEvent::Out(Some(Ok(_))) => self.rows += 1,
-            _ => {}
+            event = poll_fn(|cx| self.poll_output(cx)) => Some(event),
         }
-        Some(event)
+    }
+
+    // Never wait to fill a batch: the producer may need a reply to its first frame.
+    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<CopyEvent> {
+        let Some(output) = &mut self.output else {
+            return Poll::Pending;
+        };
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while batch.len() < COPY_BATCH_FRAMES && bytes < COPY_BATCH_BYTES {
+            match output.poll_next_unpin(cx) {
+                Poll::Pending if batch.is_empty() => return Poll::Pending,
+                Poll::Pending => break,
+                Poll::Ready(None) => {
+                    self.output = None;
+                    break;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    batch.push(Err(e));
+                    break;
+                }
+                Poll::Ready(Some(Ok(data))) => {
+                    bytes += 1 + data.message_length(); // type byte plus message
+                    self.rows += 1;
+                    batch.push(Ok(data));
+                }
+            }
+        }
+        Poll::Ready(CopyEvent::Out {
+            batch,
+            done: self.output.is_none(),
+        })
     }
 }
 
@@ -224,14 +260,16 @@ impl CopyEvent {
                     "unexpected message type during COPY BOTH".to_owned(),
                 ))));
             }
-            CopyEvent::Out(Some(data)) => {
-                // Flush each frame: the producer may wait for the peer's reply.
-                client.send(PgWireBackendMessage::CopyData(data?)).await?;
-            }
-            CopyEvent::Out(None) => {
-                client
-                    .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
-                    .await?;
+            CopyEvent::Out { batch, done } => {
+                for data in batch {
+                    client.feed(PgWireBackendMessage::CopyData(data?)).await?;
+                }
+                if done {
+                    client
+                        .feed(PgWireBackendMessage::CopyDone(CopyDone::new()))
+                        .await?;
+                }
+                client.flush().await?;
             }
         }
         let PgWireConnectionState::CopyBothInProgress(copy) = client.state() else {
@@ -281,5 +319,47 @@ impl CopyHandler for super::NoopHandler {
             "0A000".to_string(),
             "This feature is not implemented.".to_string(),
         ))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{stream, task::noop_waker_ref};
+
+    use super::*;
+
+    #[test]
+    fn copy_both_limits_ready_batches_by_frames_and_bytes() {
+        for (size, expected) in [
+            (0, COPY_BATCH_FRAMES),
+            (COPY_BATCH_BYTES / 2, 2),
+            (COPY_BATCH_BYTES, 1),
+        ] {
+            let data = bytes::Bytes::from(vec![0; size]);
+            let output = stream::repeat_with(move || Ok(CopyData::new(data.clone())))
+                .take(COPY_BATCH_FRAMES + 1);
+            let mut copy = CopyBothState::new(Box::pin(output), false);
+            let mut cx = Context::from_waker(noop_waker_ref());
+            let Poll::Ready(CopyEvent::Out { batch, done }) = copy.poll_output(&mut cx) else {
+                panic!("expected a ready batch");
+            };
+            assert_eq!(batch.len(), expected);
+            assert!(!done);
+            assert_eq!(copy.rows, expected);
+        }
+    }
+
+    #[test]
+    fn copy_both_returns_ready_frames_before_waiting_for_more() {
+        let output = stream::iter([Ok(CopyData::default()), Ok(CopyData::default())])
+            .chain(stream::pending());
+        let mut copy = CopyBothState::new(Box::pin(output), false);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let Poll::Ready(CopyEvent::Out { batch, done }) = copy.poll_output(&mut cx) else {
+            panic!("producer is waiting for a reply; flush the two ready frames");
+        };
+        assert_eq!(batch.len(), 2);
+        assert!(!done);
+        assert!(copy.poll_output(&mut cx).is_pending());
     }
 }

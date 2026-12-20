@@ -52,6 +52,14 @@ fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
     if query == "COPY OUT BINARY" {
         return Response::CopyOut(CopyResponse::new(1, 1, stream::empty()));
     }
+    if query == "COPY BOTH ERROR" {
+        let output = stream::iter([
+            Ok(CopyData::new(b"first".as_slice().into())),
+            Ok(CopyData::new(b"second".as_slice().into())),
+            Err(PgWireError::QueryCanceled),
+        ]);
+        return Response::CopyBoth(CopyResponse::new(0, 1, output));
+    }
     if matches!(query, "COPY BOTH" | "COPY BOTH BINARY" | "COPY BOTH IDLE") {
         let (tx, rx) = unbounded();
         client.session_extensions().insert(tx);
@@ -570,6 +578,21 @@ async fn binary_trailer_is_only_added_to_copy_out() {
     assert_eq!(client.next_message().await.0, b'c');
     assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');
+}
+
+#[tokio::test]
+async fn copy_both_delivers_ready_frames_before_stream_error() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    client.query("COPY BOTH ERROR").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    assert_eq!(client.next_message().await, (b'd', b"first".to_vec()));
+    assert_eq!(client.next_message().await, (b'd', b"second".to_vec()));
+    assert_eq!(client.next_message().await.0, b'E');
+    assert_eq!(client.next_message().await.0, b'Z');
+    client.query("SELECT 1").await;
+    client.expect_ready_for_query().await;
 }
 
 #[tokio::test]
