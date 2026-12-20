@@ -67,7 +67,6 @@ jobs:
     - name: Run tests on additional ring feature set
       run: cargo test --no-default-features --features server-api-ring
     - name: Run tests for client api
-      if: runner.os != 'Windows'
       run: cargo test --features client-api-aws-lc-rs
     - name: Run check sqlite example
       run: cargo check --all-targets --features _sqlite,_bundled
