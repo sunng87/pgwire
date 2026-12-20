@@ -961,61 +961,19 @@ pub(crate) mod tls_tests {
     }
 
     pub(crate) fn make_test_client_connector() -> Result<TlsConnector, IOError> {
-        // For this unit test we are only validating SNI plumbing, not cert validation.
-        // Use a custom verifier that accepts any certificate.
-        #[derive(Debug)]
-        struct NoCertVerifier;
-        impl rustls::client::danger::ServerCertVerifier for NoCertVerifier {
-            fn verify_server_cert(
-                &self,
-                _end_entity: &rustls::pki_types::CertificateDer<'_>,
-                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-                _server_name: &rustls::pki_types::ServerName<'_>,
-                _ocsp_response: &[u8],
-                _now: rustls::pki_types::UnixTime,
-            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
-            }
+        use rustls_pki_types::{CertificateDer, pem::PemObject};
 
-            fn verify_tls12_signature(
-                &self,
-                _message: &[u8],
-                _cert: &rustls::pki_types::CertificateDer<'_>,
-                _dss: &rustls::DigitallySignedStruct,
-            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-            {
-                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-            }
-
-            fn verify_tls13_signature(
-                &self,
-                _message: &[u8],
-                _cert: &rustls::pki_types::CertificateDer<'_>,
-                _dss: &rustls::DigitallySignedStruct,
-            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-            {
-                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-            }
-
-            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-                vec![
-                    rustls::SignatureScheme::RSA_PKCS1_SHA256,
-                    rustls::SignatureScheme::RSA_PKCS1_SHA384,
-                    rustls::SignatureScheme::RSA_PKCS1_SHA512,
-                    rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-                    rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-                    rustls::SignatureScheme::RSA_PSS_SHA256,
-                    rustls::SignatureScheme::RSA_PSS_SHA384,
-                    rustls::SignatureScheme::RSA_PSS_SHA512,
-                ]
-            }
-        }
-
+        // Trust only the self-signed fixture, whose SANs are localhost and 127.0.0.1.
+        let cert = CertificateDer::from_pem_reader(File::open("examples/ssl/server.crt")?)
+            .map_err(|e| IOError::new(ErrorKind::InvalidData, e))?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(cert)
+            .map_err(|e| IOError::new(ErrorKind::InvalidData, e))?;
         let mut cfg = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+            .with_root_certificates(roots)
             .with_no_client_auth();
         // Align ALPN to server to reduce negotiation variance
         cfg.alpn_protocols = vec![crate::tokio::POSTGRESQL_ALPN_NAME.to_vec()];
@@ -1322,6 +1280,52 @@ pub(crate) mod tls_tests {
             }
         });
         addr
+    }
+
+    #[cfg(feature = "client-api")]
+    #[tokio::test]
+    async fn postgres_tls_without_alpn_verifies_host_over_hostaddr() {
+        use crate::api::client::auth::DefaultStartupHandler;
+        use crate::api::client::config::{Config, SslMode};
+        use crate::api::client::query::DefaultSimpleQueryHandler;
+        use crate::error::PgWireClientError;
+        use crate::tokio::client::PgWireClient;
+
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = spawn_recording_server(queries.clone()).await;
+        let template = make_test_client_connector().unwrap();
+        let mut tls = template.config().as_ref().clone();
+        tls.alpn_protocols.clear();
+        let connector = TlsConnector::from(Arc::new(tls));
+        let connect = |host: &str| {
+            let mut config = Config::new();
+            config
+                .host(host)
+                .hostaddr(addr.ip())
+                .port(addr.port())
+                .user("pgwire")
+                .ssl_mode(SslMode::Require);
+            PgWireClient::connect(
+                Arc::new(config),
+                DefaultStartupHandler::new(),
+                Some(connector.clone()),
+            )
+        };
+
+        let mut client = connect("localhost").await.unwrap();
+        client
+            .simple_query(DefaultSimpleQueryHandler::new(), "SELECT 1")
+            .await
+            .unwrap();
+        assert_eq!(
+            *queries.lock().unwrap(),
+            [("SELECT 1".to_owned(), true, Some("localhost".to_owned()))]
+        );
+        // The IP is on the certificate, but it must not override a mismatched host.
+        assert!(matches!(
+            connect("wrong.invalid").await,
+            Err(PgWireClientError::IoError(e)) if e.kind() == ErrorKind::InvalidData
+        ));
     }
 
     /// Regression test for the CVE-2021-23214-shaped flaw: cleartext pipelined

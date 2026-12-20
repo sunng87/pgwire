@@ -49,7 +49,8 @@ pub enum SslMode {
 pub enum SslNegotiation {
     /// Use PostgreSQL SslRequest for Ssl negotiation
     Postgres,
-    /// Start Ssl handshake without negotiation, only works for PostgreSQL 17+
+    /// Start TLS without an `SSLRequest` (PostgreSQL 17+). Requires
+    /// [`SslMode::Require`] and a connector offering only `postgresql` via ALPN.
     Direct,
 }
 
@@ -114,24 +115,22 @@ impl Host {
 /// * `options` - Command line options used to configure the server.
 /// * `application_name` - Sets the `application_name` parameter on the server.
 /// * `sslmode` - Controls usage of TLS. If set to `disable`, TLS will not be used. If set to `prefer`, TLS will be used
-///   if available, but not used otherwise. If set to `require`, TLS will be forced to be used. Defaults to `prefer`.
+///   if available, but not used otherwise. With `require`, TCP connections fail without a TLS connector or if the
+///   server refuses TLS. Defaults to `prefer`. Unix domain sockets do not use TLS.
+/// * `sslnegotiation` - Use `postgres` (default) to send an `SSLRequest` first, or `direct` for direct TLS
+///   (PostgreSQL 17+). Direct TLS requires `sslmode=require` and `postgresql` as the only ALPN protocol.
 /// * `host` - The host to connect to. On Unix platforms, if the host starts with a `/` character it is treated as the
 ///   path to the directory containing Unix domain sockets. Otherwise, it is treated as a hostname. Multiple hosts
-///   can be specified, separated by commas. Each host will be tried in turn when connecting. Required if connecting
-///   with the `connect` method.
+///   can be specified, separated by commas. Each host will be tried in turn when connecting. Required unless
+///   `hostaddr` is supplied.
 /// * `hostaddr` - Numeric IP address of host to connect to. This should be in the standard IPv4 address format,
 ///   e.g., 172.28.40.9. If your machine supports IPv6, you can also use those addresses.
 ///   If this parameter is not specified, the value of `host` will be looked up to find the corresponding IP address,
 ///   or if host specifies an IP address, that value will be used directly.
 ///   Using `hostaddr` allows the application to avoid a host name look-up, which might be important in applications
-///   with time constraints. However, a host name is required for TLS certificate verification.
-///   Specifically:
-///   * If `hostaddr` is specified without `host`, the value for `hostaddr` gives the server network address.
-///     The connection attempt will fail if the authentication method requires a host name;
-///   * If `host` is specified without `hostaddr`, a host name lookup occurs;
-///   * If both `host` and `hostaddr` are specified, the value for `hostaddr` gives the server network address.
-///     The value for `host` is ignored unless the authentication method requires it,
-///     in which case it will be used as the host name.
+///   with time constraints. If both `host` and `hostaddr` are supplied, TCP connects to `hostaddr` but TLS
+///   uses `host` for certificate verification. With `hostaddr` alone, TLS verifies the IP address instead,
+///   which requires a matching IP subject alternative name in the server certificate.
 /// * `port` - The port to connect to. Multiple ports can be specified, separated by commas. The number of ports must be
 ///   either 1, in which case it will be used for all hosts, or the same as the number of hosts. Defaults to 5432 if
 ///   omitted or the empty string.
