@@ -606,7 +606,21 @@ async fn next_frontend_message(
     reader: &mut (impl AsyncRead + Unpin),
     context: DecodeContext,
     buffer: &mut BytesMut,
+    defer_input: bool,
 ) -> Option<PgWireFrontendMessage> {
+    if defer_input {
+        // After frontend CopyDone the output stream may be idle indefinitely.
+        // Keep watching for EOF even behind a pipelined Sync, but leave all
+        // bytes for the next query cycle and bound read-ahead for slow streams.
+        const READ_AHEAD: usize = 64 * 1024;
+        let mut reader = reader.take(READ_AHEAD.saturating_sub(buffer.len()) as u64);
+        while reader.limit() > 0 {
+            if reader.read_buf(buffer).await.ok()? == 0 {
+                return None;
+            }
+        }
+        return std::future::pending().await;
+    }
     loop {
         if let Some(message) = PgWireFrontendMessage::decode(buffer, &context).ok()? {
             return Some(message);
@@ -680,8 +694,14 @@ where
 
         loop {
             let codec = socket.codec_mut();
-            let next_msg =
-                next_frontend_message(&mut reader, codec.decode_context(), &mut read_buffer);
+            let defer_input =
+                matches!(codec.client_info.state(), CopyBothInProgress(copy) if !copy.reading);
+            let next_msg = next_frontend_message(
+                &mut reader,
+                codec.decode_context(),
+                &mut read_buffer,
+                defer_input,
+            );
             let msg = match &mut codec.client_info.state {
                 AwaitingStartup | AuthenticationInProgress => select! {
                     _ = &mut startup_timeout => None,

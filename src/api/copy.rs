@@ -148,7 +148,7 @@ pub(crate) enum CopyEvent {
 /// A COPY BOTH exchange. Each direction can finish independently.
 pub struct CopyBothState {
     output: Option<SendableCopyDataStream>,
-    reading: bool,
+    pub(crate) reading: bool,
     pub(crate) extended: bool,
     rows: usize,
 }
@@ -181,8 +181,7 @@ impl CopyBothState {
     ) -> Option<CopyEvent> {
         let event = if let Some(output) = &mut self.output {
             tokio::select! {
-                // Leave any pipelined Sync for the dispatcher after frontend CopyDone.
-                msg = input, if self.reading => CopyEvent::In(msg?),
+                msg = input => CopyEvent::In(msg?),
                 data = output.next() => CopyEvent::Out(data),
             }
         } else {

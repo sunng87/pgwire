@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use futures::{Sink, SinkExt, stream};
+use futures::{Sink, SinkExt, StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -52,9 +52,13 @@ fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
     if query == "COPY OUT BINARY" {
         return Response::CopyOut(CopyResponse::new(1, 1, stream::empty()));
     }
-    if query == "COPY BOTH" || query == "COPY BOTH BINARY" {
+    if matches!(query, "COPY BOTH" | "COPY BOTH BINARY" | "COPY BOTH IDLE") {
         let (tx, rx) = unbounded();
         client.session_extensions().insert(tx);
+        if query == "COPY BOTH IDLE" {
+            // Stay subscribed after the handler sends its final reply.
+            return Response::CopyBoth(CopyResponse::new(0, 1, rx.chain(stream::pending())));
+        }
         let format = i8::from(query.ends_with("BINARY"));
         return Response::CopyBoth(CopyResponse::new(format, 1, rx));
     }
@@ -511,6 +515,36 @@ async fn copy_both_exchanges_data_and_half_closes() {
         assert_eq!(client.next_message().await.0, b'Z');
         client.query("SELECT 1").await;
         client.expect_ready_for_query().await;
+    }
+}
+
+#[tokio::test]
+async fn copy_both_detects_disconnect_after_copy_done_with_idle_output() {
+    let (port, _) = spawn_server().await;
+    for extended in [false, true] {
+        let mut client = RawClient::connect(port).await;
+        client.expect_ready_for_query().await;
+        if extended {
+            client.parse("COPY BOTH IDLE").await;
+            client.bind().await;
+            client.execute().await;
+        } else {
+            client.query("COPY BOTH IDLE").await;
+        }
+        assert_eq!(client.expect("WE").await.0, b'W');
+        if extended {
+            // Pipeline Sync in the same write as CopyDone.
+            client.write_raw(b"c\0\0\0\x04S\0\0\0\x04").await;
+        } else {
+            client.copy_done().await;
+        }
+        assert_eq!(client.next_message().await, (b'd', b"bye".to_vec()));
+        client.writer.shutdown().await.unwrap();
+        let n = timeout(Duration::from_secs(2), client.reader.read(&mut [0]))
+            .await
+            .expect("server retained the connection waiting for COPY BOTH output")
+            .unwrap();
+        assert_eq!(n, 0);
     }
 }
 
