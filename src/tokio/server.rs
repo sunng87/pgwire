@@ -19,9 +19,8 @@ use tokio_util::codec::{Decoder, Encoder, Framed, FramedParts};
 
 use crate::api::auth::StartupHandler;
 use crate::api::cancel::CancelHandler;
-use crate::api::copy::{CopyBoth, CopyEvent, CopyHandler};
+use crate::api::copy::{CopyEvent, CopyHandler};
 use crate::api::query::{ExtendedQueryHandler, SimpleQueryHandler, send_ready_for_query};
-use crate::api::results::SendableCopyDataStream;
 use crate::api::{
     ClientInfo, ClientPortalStore, DefaultClient, ErrorHandler, PgWireConnectionState,
     PgWireServerHandlers,
@@ -43,22 +42,23 @@ const STARTUP_TIMEOUT_MILLIS: u64 = 60_000;
 
 /// Codec for encoding and decoding PostgreSQL wire protocol messages on the server side.
 #[non_exhaustive]
-#[derive(new)]
+#[derive(Debug, new)]
 pub struct PgWireMessageServerCodec<S> {
     pub client_info: DefaultClient<S>,
-    #[new(default)]
-    decode_context: DecodeContext,
-    #[new(default)]
-    copy_both_stream: Option<SendableCopyDataStream>,
 }
 
-impl<S: std::fmt::Debug> std::fmt::Debug for PgWireMessageServerCodec<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PgWireMessageServerCodec")
-            .field("client_info", &self.client_info)
-            .field("decode_context", &self.decode_context)
-            .field("has_copy_both_stream", &self.copy_both_stream.is_some())
-            .finish()
+impl<S> PgWireMessageServerCodec<S> {
+    // Snapshot the decoder flags so reading doesn't borrow the COPY BOTH stream.
+    fn decode_context(&self) -> DecodeContext {
+        let state = self.client_info.state();
+        let awaiting_ssl = matches!(state, PgWireConnectionState::AwaitingSslRequest);
+        DecodeContext {
+            protocol_version: self.client_info.protocol_version,
+            awaiting_frontend_ssl: awaiting_ssl,
+            awaiting_frontend_startup: awaiting_ssl
+                || matches!(state, PgWireConnectionState::AwaitingStartup),
+            ..DecodeContext::default()
+        }
     }
 }
 
@@ -67,26 +67,7 @@ impl<S> Decoder for PgWireMessageServerCodec<S> {
     type Error = PgWireError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        self.decode_context.protocol_version = self.client_info.protocol_version;
-
-        match self.client_info.state() {
-            PgWireConnectionState::AwaitingSslRequest => {
-                self.decode_context.awaiting_frontend_ssl = true;
-                self.decode_context.awaiting_frontend_startup = true;
-            }
-
-            PgWireConnectionState::AwaitingStartup => {
-                self.decode_context.awaiting_frontend_ssl = false;
-                self.decode_context.awaiting_frontend_startup = true;
-            }
-
-            _ => {
-                self.decode_context.awaiting_frontend_startup = false;
-                self.decode_context.awaiting_frontend_ssl = false;
-            }
-        }
-
-        PgWireFrontendMessage::decode(src, &self.decode_context)
+        PgWireFrontendMessage::decode(src, &self.decode_context())
     }
 }
 
@@ -134,21 +115,12 @@ impl<T, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
         self.codec_mut().client_info.set_protocol_version(version);
     }
 
-    fn state(&self) -> PgWireConnectionState {
-        self.codec().client_info.state
+    fn state(&self) -> &PgWireConnectionState {
+        self.codec().client_info.state()
     }
 
     fn set_state(&mut self, new_state: PgWireConnectionState) {
-        let codec = self.codec_mut();
-        if !matches!(new_state, PgWireConnectionState::CopyBothInProgress(_)) {
-            // A query hook may fail after setting up COPY BOTH but before dispatch.
-            codec.copy_both_stream = None;
-        }
-        codec.client_info.set_state(new_state);
-    }
-
-    fn copy_both_stream(&mut self) -> PgWireResult<&mut Option<SendableCopyDataStream>> {
-        Ok(&mut self.codec_mut().copy_both_stream)
+        self.codec_mut().client_info.set_state(new_state);
     }
 
     fn metadata(&self) -> &std::collections::HashMap<String, String> {
@@ -253,7 +225,7 @@ where
             }
         }
         PgWireConnectionState::CopyInProgress(is_extended_query) => {
-            // query or query in progress
+            let is_extended_query = *is_extended_query;
             match message {
                 PgWireFrontendMessage::CopyData(copy_data) => {
                     copy_handler.on_copy_data(socket, copy_data).await?;
@@ -630,13 +602,13 @@ fn split_transport<S>(
     (reader, parts.read_buf, Framed::from_parts(write_parts))
 }
 
-async fn next_frontend_message<S>(
+async fn next_frontend_message(
     reader: &mut (impl AsyncRead + Unpin),
-    codec: &mut PgWireMessageServerCodec<S>,
+    context: DecodeContext,
     buffer: &mut BytesMut,
 ) -> Option<PgWireFrontendMessage> {
     loop {
-        if let Some(message) = codec.decode(buffer).ok()? {
+        if let Some(message) = PgWireFrontendMessage::decode(buffer, &context).ok()? {
             return Some(message);
         }
         if reader.read_buf(buffer).await.ok()? == 0 {
@@ -693,6 +665,10 @@ where
     H: PgWireServerHandlers,
     EQ: ExtendedQueryHandler,
 {
+    use PgWireConnectionState::{
+        AuthenticationInProgress, AwaitingStartup, CopyBothInProgress, CopyInProgress,
+    };
+
     let startup_handler = handlers.startup_handler();
     let simple_query_handler = handlers.simple_query_handler();
     let copy_handler = handlers.copy_handler();
@@ -701,24 +677,18 @@ where
     async move {
         let (mut reader, mut read_buffer, mut socket) = split_transport(socket);
         let cancel_on_disconnect = socket.codec().client_info.cancel_on_disconnect.clone();
-        let mut copy_both: Option<CopyBoth> = None;
 
         loop {
-            let starting_up = matches!(
-                socket.state(),
-                PgWireConnectionState::AwaitingStartup
-                    | PgWireConnectionState::AuthenticationInProgress
-            );
-            let next_msg = next_frontend_message(&mut reader, socket.codec_mut(), &mut read_buffer);
-            let msg = if starting_up {
-                select! {
+            let codec = socket.codec_mut();
+            let next_msg =
+                next_frontend_message(&mut reader, codec.decode_context(), &mut read_buffer);
+            let msg = match &mut codec.client_info.state {
+                AwaitingStartup | AuthenticationInProgress => select! {
                     _ = &mut startup_timeout => None,
                     msg = next_msg => msg.map(CopyEvent::In),
-                }
-            } else if let Some(copy) = &mut copy_both {
-                copy.next_event(next_msg).await
-            } else {
-                next_msg.await.map(CopyEvent::In)
+                },
+                CopyBothInProgress(copy) => copy.next_event(next_msg).await,
+                _ => next_msg.await.map(CopyEvent::In),
             };
 
             let Some(msg) = msg else {
@@ -732,39 +702,31 @@ where
                 break;
             }
             let is_extended_query = match socket.state() {
-                PgWireConnectionState::CopyInProgress(extended)
-                | PgWireConnectionState::CopyBothInProgress(extended) => extended,
+                CopyInProgress(extended) => *extended,
+                CopyBothInProgress(copy) => copy.extended,
                 _ => matches!(&msg, CopyEvent::In(msg) if msg.is_extended_query()),
             };
             let is_cancel_request =
                 matches!(msg, CopyEvent::In(PgWireFrontendMessage::CancelRequest(_)));
             let (pid, secret_key) = socket.pid_and_secret_key();
             let dispatch = async {
-                let result = match (msg, copy_both.take()) {
-                    (msg, Some(copy)) => {
-                        copy.dispatch(msg, &mut socket, copy_handler.as_ref()).await
+                let result = match msg {
+                    CopyEvent::In(msg) if !matches!(socket.state(), CopyBothInProgress(_)) => {
+                        process_message(
+                            msg,
+                            &mut socket,
+                            startup_handler.clone(),
+                            simple_query_handler.clone(),
+                            extended_query_handler.clone(),
+                            copy_handler.clone(),
+                            cancel_handler.clone(),
+                        )
+                        .await
                     }
-                    (CopyEvent::In(msg), None) => process_message(
-                        msg,
-                        &mut socket,
-                        startup_handler.clone(),
-                        simple_query_handler.clone(),
-                        extended_query_handler.clone(),
-                        copy_handler.clone(),
-                        cancel_handler.clone(),
-                    )
-                    .await
-                    .and_then(|()| CopyBoth::take(&mut socket)),
-                    (CopyEvent::Out(_), None) => {
-                        unreachable!("output without an active COPY BOTH")
-                    }
+                    msg => msg.dispatch(&mut socket, copy_handler.as_ref()).await,
                 };
-                let mut e = match result {
-                    Ok(next) => {
-                        copy_both = next;
-                        return Ok(false);
-                    }
-                    Err(e) => e,
+                let Err(mut e) = result else {
+                    return Ok(false);
                 };
                 error_handler.on_error(&socket, &mut e);
                 // A FATAL error ends the session, as in PostgreSQL. Closing

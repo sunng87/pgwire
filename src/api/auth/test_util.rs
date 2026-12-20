@@ -62,7 +62,7 @@ impl ClientInfo for TestClient {
     fn set_pid_and_secret_key(&mut self, pid: i32, secret_key: SecretKey) {
         self.inner.set_pid_and_secret_key(pid, secret_key)
     }
-    fn state(&self) -> PgWireConnectionState {
+    fn state(&self) -> &PgWireConnectionState {
         self.inner.state()
     }
     fn set_state(&mut self, new_state: PgWireConnectionState) {

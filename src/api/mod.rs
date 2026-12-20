@@ -47,7 +47,7 @@ pub mod transaction;
 pub const DEFAULT_NAME: &str = "POSTGRESQL_DEFAULT_NAME";
 
 /// States of a PostgreSQL connection lifecycle.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 pub enum PgWireConnectionState {
     /// Waiting for an SSL request from the client.
     #[default]
@@ -62,8 +62,8 @@ pub enum PgWireConnectionState {
     QueryInProgress,
     /// Receiving COPY IN data. The flag indicates the extended query protocol.
     CopyInProgress(bool),
-    /// Driving COPY BOTH until both directions finish. The flag indicates the extended query protocol.
-    CopyBothInProgress(bool),
+    /// Driving COPY BOTH until both directions finish.
+    CopyBothInProgress(copy::CopyBothState),
     /// Waiting for a Sync message from the client.
     AwaitingSync,
 }
@@ -153,20 +153,10 @@ pub trait ClientInfo {
     fn set_pid_and_secret_key(&mut self, pid: i32, secret_key: SecretKey);
 
     /// Returns the current connection state.
-    fn state(&self) -> PgWireConnectionState;
+    fn state(&self) -> &PgWireConnectionState;
 
     /// Transitions the connection to a new state.
     fn set_state(&mut self, new_state: PgWireConnectionState);
-
-    /// Output stream handed from the query handler to the duplex dispatcher.
-    /// Only transports that support COPY BOTH need to provide this slot.
-    fn copy_both_stream(
-        &mut self,
-    ) -> Result<&mut Option<results::SendableCopyDataStream>, PgWireError> {
-        Err(PgWireError::ApiError(
-            "transport does not support COPY BOTH".into(),
-        ))
-    }
 
     /// Returns the current transaction status.
     fn transaction_status(&self) -> TransactionStatus;
@@ -300,8 +290,8 @@ impl<S> ClientInfo for DefaultClient<S> {
         self.protocol_version = version;
     }
 
-    fn state(&self) -> PgWireConnectionState {
-        self.state
+    fn state(&self) -> &PgWireConnectionState {
+        &self.state
     }
 
     fn set_state(&mut self, new_state: PgWireConnectionState) {

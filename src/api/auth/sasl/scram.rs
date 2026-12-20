@@ -1673,8 +1673,8 @@ mod tests {
                 _key: crate::messages::startup::SecretKey,
             ) {
             }
-            fn state(&self) -> crate::api::PgWireConnectionState {
-                crate::api::PgWireConnectionState::AuthenticationInProgress
+            fn state(&self) -> &crate::api::PgWireConnectionState {
+                &crate::api::PgWireConnectionState::AuthenticationInProgress
             }
             fn set_state(&mut self, _s: crate::api::PgWireConnectionState) {}
             fn transaction_status(&self) -> crate::messages::response::TransactionStatus {
@@ -1771,8 +1771,8 @@ mod tests {
                 _key: crate::messages::startup::SecretKey,
             ) {
             }
-            fn state(&self) -> crate::api::PgWireConnectionState {
-                crate::api::PgWireConnectionState::AuthenticationInProgress
+            fn state(&self) -> &crate::api::PgWireConnectionState {
+                &crate::api::PgWireConnectionState::AuthenticationInProgress
             }
             fn set_state(&mut self, _s: crate::api::PgWireConnectionState) {}
             fn transaction_status(&self) -> crate::messages::response::TransactionStatus {

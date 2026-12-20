@@ -123,19 +123,21 @@ where
     Ok(())
 }
 
-/// Send the COPY BOTH header and leave the output stream for the socket dispatcher.
-pub async fn send_copy_both_response<C>(client: &mut C, resp: CopyResponse) -> PgWireResult<()>
+/// Send the COPY BOTH header and return the stream for [`CopyBothState`].
+pub async fn send_copy_both_response<C>(
+    client: &mut C,
+    resp: CopyResponse,
+) -> PgWireResult<SendableCopyDataStream>
 where
-    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin,
+    C: Sink<PgWireBackendMessage> + Unpin,
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let header = CopyBothResponse::new(resp.format, resp.columns as i16, resp.column_formats());
-    *client.copy_both_stream()? = Some(resp.data_stream);
     client
         .send(PgWireBackendMessage::CopyBothResponse(header))
         .await?;
-    Ok(())
+    Ok(resp.data_stream)
 }
 
 pub(crate) enum CopyEvent {
@@ -143,64 +145,75 @@ pub(crate) enum CopyEvent {
     Out(Option<PgWireResult<CopyData>>),
 }
 
-/// The socket loop owns the reader, so select an event before dispatching it
-/// under the same disconnect handling as other frontend messages.
-pub(crate) struct CopyBoth {
-    output: SendableCopyDataStream,
+/// A COPY BOTH exchange. Each direction can finish independently.
+pub struct CopyBothState {
+    output: Option<SendableCopyDataStream>,
     reading: bool,
-    writing: bool,
-    extended: bool,
+    pub(crate) extended: bool,
     rows: usize,
 }
 
-impl CopyBoth {
-    pub(crate) fn take(client: &mut impl ClientInfo) -> PgWireResult<Option<Self>> {
-        let PgWireConnectionState::CopyBothInProgress(extended) = client.state() else {
-            return Ok(None);
-        };
-        let output = client
-            .copy_both_stream()?
-            .take()
-            .ok_or(PgWireError::NotReadyForQuery)?;
-        Ok(Some(Self {
-            output,
+impl Debug for CopyBothState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyBothState")
+            .field("reading", &self.reading)
+            .field("writing", &self.output.is_some())
+            .field("extended", &self.extended)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+impl CopyBothState {
+    /// Start an exchange with both directions open. `extended` indicates the extended query protocol.
+    pub fn new(output: SendableCopyDataStream, extended: bool) -> Self {
+        Self {
+            output: Some(output),
             reading: true,
-            writing: true,
             extended,
             rows: 0,
-        }))
+        }
     }
 
     pub(crate) async fn next_event(
         &mut self,
         input: impl Future<Output = Option<PgWireFrontendMessage>>,
     ) -> Option<CopyEvent> {
-        tokio::select! {
-            // Leave any pipelined Sync for the dispatcher after frontend CopyDone.
-            msg = input, if self.reading => msg.map(CopyEvent::In),
-            data = self.output.next(), if self.writing => Some(CopyEvent::Out(data)),
+        let event = if let Some(output) = &mut self.output {
+            tokio::select! {
+                // Leave any pipelined Sync for the dispatcher after frontend CopyDone.
+                msg = input, if self.reading => CopyEvent::In(msg?),
+                data = output.next() => CopyEvent::Out(data),
+            }
+        } else {
+            CopyEvent::In(input.await?)
+        };
+        // Update the state before releasing the borrow for the handler's &mut client.
+        match &event {
+            CopyEvent::In(PgWireFrontendMessage::CopyDone(_)) => self.reading = false,
+            CopyEvent::Out(None) => self.output = None,
+            CopyEvent::Out(Some(Ok(_))) => self.rows += 1,
+            _ => {}
         }
+        Some(event)
     }
+}
 
-    /// Return the exchange for the next iteration until both halves are closed.
+impl CopyEvent {
     pub(crate) async fn dispatch<C>(
-        mut self,
-        event: CopyEvent,
+        self,
         client: &mut C,
         handler: &impl CopyHandler,
-    ) -> PgWireResult<Option<Self>>
+    ) -> PgWireResult<()>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
         PgWireError: From<C::Error>,
     {
         use PgWireFrontendMessage as Frontend;
-        match event {
+        match self {
             CopyEvent::In(Frontend::CopyData(data)) => handler.on_copy_data(client, data).await?,
-            CopyEvent::In(Frontend::CopyDone(done)) => {
-                handler.on_copy_done(client, done).await?;
-                self.reading = false;
-            }
+            CopyEvent::In(Frontend::CopyDone(done)) => handler.on_copy_done(client, done).await?,
             CopyEvent::In(Frontend::CopyFail(fail)) => {
                 return Err(handler.on_copy_fail(client, fail).await);
             }
@@ -215,29 +228,31 @@ impl CopyBoth {
             CopyEvent::Out(Some(data)) => {
                 // Flush each frame: the producer may wait for the peer's reply.
                 client.send(PgWireBackendMessage::CopyData(data?)).await?;
-                self.rows += 1;
             }
             CopyEvent::Out(None) => {
                 client
                     .send(PgWireBackendMessage::CopyDone(CopyDone::new()))
                     .await?;
-                self.writing = false;
             }
         }
-        if self.reading || self.writing {
-            return Ok(Some(self));
+        let PgWireConnectionState::CopyBothInProgress(copy) = client.state() else {
+            return Ok(());
+        };
+        if copy.reading || copy.output.is_some() {
+            return Ok(());
         }
-        let tag = Tag::new("COPY").with_rows(self.rows);
+        let extended = copy.extended;
+        let tag = Tag::new("COPY").with_rows(copy.rows);
         client
             .send(PgWireBackendMessage::CommandComplete(tag.into()))
             .await?;
-        if self.extended {
+        if extended {
             client.set_state(PgWireConnectionState::AwaitingSync);
         } else {
             client.set_state(PgWireConnectionState::ReadyForQuery);
             send_ready_for_query(client, client.transaction_status()).await?;
         }
-        Ok(None)
+        Ok(())
     }
 }
 

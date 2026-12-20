@@ -149,9 +149,11 @@ pub trait SimpleQueryHandler: Send + Sync {
                                 "COPY BOTH must be the final query response".to_owned(),
                             ))));
                         }
-                        copy::send_copy_both_response(client, result).await?;
+                        let output = copy::send_copy_both_response(client, result).await?;
                         client.set_transaction_status(transaction_status);
-                        client.set_state(PgWireConnectionState::CopyBothInProgress(false));
+                        client.set_state(PgWireConnectionState::CopyBothInProgress(
+                            copy::CopyBothState::new(output, false),
+                        ));
                         return Ok(());
                     }
                 }
@@ -375,8 +377,10 @@ pub trait ExtendedQueryHandler: Send + Sync {
                     false
                 }
                 Response::CopyBoth(result) => {
-                    copy::send_copy_both_response(client, result).await?;
-                    client.set_state(PgWireConnectionState::CopyBothInProgress(true));
+                    let output = copy::send_copy_both_response(client, result).await?;
+                    client.set_state(PgWireConnectionState::CopyBothInProgress(
+                        copy::CopyBothState::new(output, true),
+                    ));
                     return Ok(());
                 }
             }
@@ -968,7 +972,7 @@ mod extended_empty_query_tests {
             self.inner.set_pid_and_secret_key(pid, secret_key)
         }
 
-        fn state(&self) -> PgWireConnectionState {
+        fn state(&self) -> &PgWireConnectionState {
             self.inner.state()
         }
 
