@@ -27,43 +27,236 @@ impl TryFrom<&str> for ExtraFloatDigits {
 }
 
 impl ExtraFloatDigits {
-    const FLT_DIG: i32 = 6;
-    const DBL_DIG: i32 = 15;
-
     /// Format an f64 value the same way PostgreSQL's `float8out` does.
     pub fn format_f64(&self, value: f64) -> SmolStr {
-        if let Some(s) = format_non_finite(value) {
-            return s;
-        }
-
-        let extra = self.0.clamp(-15, 3) as i32;
-        if extra > 0 {
-            // Shortest round-trip digits, as PostgreSQL's d2s.c (also ryu).
-            let mut buffer = ryu::Buffer::new();
-            let (negative, digits, exp) = decompose(buffer.format_finite(value));
-            layout(negative, &digits, exp, Self::DBL_DIG)
-        } else {
-            format_with_precision(value, Self::DBL_DIG + extra)
-        }
+        format_float(value, self.0)
     }
 
     /// Format an f32 value the same way PostgreSQL's `float4out` does.
     pub fn format_f32(&self, value: f32) -> SmolStr {
-        if let Some(s) = format_non_finite(value as f64) {
-            return s;
-        }
+        format_float(value, self.0)
+    }
+}
 
-        let extra = self.0.clamp(-15, 3) as i32;
-        if extra > 0 {
-            // Shortest round-trip digits, as PostgreSQL's f2s.c (also ryu).
-            let mut buffer = ryu::Buffer::new();
-            let (negative, digits, exp) = decompose(buffer.format_finite(value));
-            layout(negative, &digits, exp, Self::FLT_DIG)
+/// What the formatting needs to know about `f32` (float4) and `f64` (float8).
+trait PgFloat: Copy + PartialEq + std::str::FromStr + ryu::Float {
+    /// `FLT_DIG` / `DBL_DIG`
+    const DIG: i32;
+    /// Significant digits that always identify a value uniquely.
+    const MAX_DIGITS: usize;
+
+    fn to_f64(self) -> f64;
+    fn abs(self) -> Self;
+    /// The exact value of a finite, non-negative float as
+    /// `mantissa * 2^exp`, and whether the next float down is closer than the
+    /// next one up (true at the bottom of each binade except the lowest).
+    fn decode(self) -> (u64, i32, bool);
+}
+
+impl PgFloat for f64 {
+    const DIG: i32 = 15;
+    const MAX_DIGITS: usize = 17;
+
+    fn to_f64(self) -> f64 {
+        self
+    }
+
+    fn abs(self) -> Self {
+        f64::abs(self)
+    }
+
+    fn decode(self) -> (u64, i32, bool) {
+        let bits = self.to_bits();
+        let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1 << 52) - 1);
+        if biased_exp == 0 {
+            (fraction, -1074, false)
         } else {
-            // PostgreSQL passes the float4 to snprintf, which promotes it to
-            // double.
-            format_with_precision(value as f64, Self::FLT_DIG + extra)
+            (
+                fraction | (1 << 52),
+                biased_exp - 1075,
+                fraction == 0 && biased_exp > 1,
+            )
         }
+    }
+}
+
+impl PgFloat for f32 {
+    const DIG: i32 = 6;
+    const MAX_DIGITS: usize = 9;
+
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+
+    fn abs(self) -> Self {
+        f32::abs(self)
+    }
+
+    fn decode(self) -> (u64, i32, bool) {
+        let bits = self.to_bits();
+        let biased_exp = ((bits >> 23) & 0xff) as i32;
+        let fraction = (bits & ((1 << 23) - 1)) as u64;
+        if biased_exp == 0 {
+            (fraction, -149, false)
+        } else {
+            (
+                fraction | (1 << 23),
+                biased_exp - 150,
+                fraction == 0 && biased_exp > 1,
+            )
+        }
+    }
+}
+
+fn format_float<F: PgFloat>(value: F, extra_float_digits: i8) -> SmolStr {
+    if let Some(s) = format_non_finite(value.to_f64()) {
+        return s;
+    }
+
+    let extra = extra_float_digits.clamp(-15, 3) as i32;
+    if extra > 0 {
+        let (negative, digits, exp) = shortest_digits(value);
+        layout(negative, &digits, exp, F::DIG)
+    } else {
+        // PostgreSQL passes float4 to snprintf, which promotes it to double.
+        format_with_precision(value.to_f64(), F::DIG + extra)
+    }
+}
+
+/// The shortest digits that read back as `value`, as PostgreSQL's `d2s.c` /
+/// `f2s.c` choose them.
+///
+/// Both are Ryu, but PostgreSQL builds it without `STRICTLY_SHORTEST`, so a
+/// decimal lying exactly halfway between two floats is never chosen, even
+/// though `strtod` would read it back correctly by rounding ties to even. The
+/// ryu crate does choose such a decimal (e.g. `1e23`, `5e22`, float4
+/// `1.5e10`), so in that case search for the shortest decimal strictly
+/// between the halfway points instead.
+fn shortest_digits<F: PgFloat>(value: F) -> (bool, Vec<u8>, i32) {
+    let mut buffer = ryu::Buffer::new();
+    let (negative, digits, exp) = decompose(buffer.format_finite(value));
+    if digits.is_empty() {
+        return (negative, digits, exp);
+    }
+
+    let value = value.abs();
+    if !is_halfway(value, Decimal::new(&digits, exp, digits.len())) {
+        return (negative, digits, exp);
+    }
+
+    for len in digits.len()..=F::MAX_DIGITS {
+        // the closest decimal with `len` digits, and its neighbours
+        let formatted = format!("{:.*e}", len - 1, value.to_f64());
+        let (_, nearest_digits, nearest_exp) = decompose(&formatted);
+        let nearest = Decimal::new(&nearest_digits, nearest_exp, len);
+        for candidate in [Some(nearest), nearest.prev(len), Some(nearest.next())]
+            .into_iter()
+            .flatten()
+        {
+            if candidate.to_string().parse::<F>().ok() == Some(value)
+                && !is_halfway(value, candidate)
+            {
+                let (_, digits, exp) = decompose(&candidate.to_string());
+                return (negative, digits, exp);
+            }
+        }
+    }
+
+    // MAX_DIGITS always identifies the value; not reached.
+    (negative, digits, exp)
+}
+
+/// `mantissa * 10^exp`
+#[derive(Clone, Copy)]
+struct Decimal {
+    mantissa: u64,
+    exp: i32,
+}
+
+impl Decimal {
+    /// From significant digits (ASCII) and the decimal exponent of the first
+    /// one, padded with zeros to `len` digits.
+    fn new(digits: &[u8], first_digit_exp: i32, len: usize) -> Self {
+        let mantissa = (0..len).fold(0u64, |m, i| {
+            m * 10 + digits.get(i).map_or(0, |d| (d - b'0') as u64)
+        });
+        Decimal {
+            mantissa,
+            exp: first_digit_exp - (len as i32 - 1),
+        }
+    }
+
+    /// The next smaller decimal with `len` digits.
+    fn prev(self, len: usize) -> Option<Self> {
+        if self.mantissa == 10u64.pow(len as u32 - 1) {
+            // 1000 -> 9999 (one place further right)
+            Some(Decimal {
+                mantissa: 10u64.pow(len as u32) - 1,
+                exp: self.exp - 1,
+            })
+        } else {
+            self.mantissa.checked_sub(1).map(|mantissa| Decimal {
+                mantissa,
+                exp: self.exp,
+            })
+        }
+    }
+
+    /// The next larger decimal with the same number of digits (9999 -> 10000
+    /// is the same value as 1000 one place further left).
+    fn next(self) -> Self {
+        Decimal {
+            mantissa: self.mantissa + 1,
+            exp: self.exp,
+        }
+    }
+
+    /// Whether this is exactly `odd * 2^exp2`, for an odd `odd`.
+    fn equals_dyadic(self, odd: u64, exp2: i32) -> bool {
+        if self.mantissa == 0 {
+            return false;
+        }
+        // mantissa * 10^exp == q * 2^exp, with q = mantissa * 5^exp
+        let pow5 = match 5u128.checked_pow(self.exp.unsigned_abs()) {
+            Some(p) => p,
+            None => return false,
+        };
+        let q = if self.exp >= 0 {
+            match (self.mantissa as u128).checked_mul(pow5) {
+                Some(q) => q,
+                None => return false,
+            }
+        } else if (self.mantissa as u128).is_multiple_of(pow5) {
+            self.mantissa as u128 / pow5
+        } else {
+            return false;
+        };
+        let twos = q.trailing_zeros() as i32;
+        q >> twos == odd as u128 && twos + self.exp == exp2
+    }
+}
+
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}e{}", self.mantissa, self.exp)
+    }
+}
+
+/// Whether `decimal` lies exactly halfway between finite, positive `value`
+/// and one of its neighbouring floats.
+fn is_halfway<F: PgFloat>(value: F, decimal: Decimal) -> bool {
+    let (mantissa, exp, closer_below) = value.decode();
+    // halfway up: (2m + 1) * 2^(e - 1)
+    if decimal.equals_dyadic(2 * mantissa + 1, exp - 1) {
+        return true;
+    }
+    // halfway down: (2m - 1) * 2^(e - 1), or (4m - 1) * 2^(e - 2) when the
+    // float below is only half as far away
+    if closer_below {
+        decimal.equals_dyadic(4 * mantissa - 1, exp - 2)
+    } else {
+        decimal.equals_dyadic(2 * mantissa - 1, exp - 1)
     }
 }
 
@@ -258,6 +451,15 @@ mod tests {
             (1, f64::INFINITY, "Infinity"),
             (1, f64::NEG_INFINITY, "-Infinity"),
             (3, 1e100, "1e+100"),
+            // halfway between two floats: PostgreSQL's Ryu excludes these
+            (1, 1e23, "9.999999999999999e+22"),
+            (1, 5e22, "4.9999999999999996e+22"),
+            (1, 2.5e22, "2.4999999999999998e+22"),
+            (1, 9.5e21, "9.500000000000001e+21"),
+            (1, 9.999995e19, "9.999995000000001e+19"),
+            (1, 4.881978970290374e16, "4.8819789702903744e+16"),
+            (3, -2.116609353316843e16, "-2.1166093533168432e+16"),
+            (1, 9007199254740992.0, "9.007199254740992e+15"),
             (0, 1.0, "1"),
             (0, 1e20, "1e+20"),
             (0, 1.7976931348623157e308, "1.79769313486232e+308"),
@@ -303,6 +505,13 @@ mod tests {
             (1, -0.0, "-0"),
             (1, f32::INFINITY, "Infinity"),
             (1, f32::NEG_INFINITY, "-Infinity"),
+            // halfway between two floats: PostgreSQL's Ryu excludes these
+            (1, 1.5e10, "1.5000001e+10"),
+            (1, 9.99995e7, "9.9999504e+07"),
+            (2, 9.995e8, "9.9950003e+08"),
+            (1, -5.772479e7, "-5.7724792e+07"),
+            (1, 1e-45, "1e-45"),
+            (1, f32::MIN_POSITIVE, "1.1754944e-38"),
             (0, 0.3, "0.3"),
             (0, 1e6, "1e+06"),
             (0, 123456.0, "123456"),
