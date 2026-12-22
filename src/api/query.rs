@@ -58,7 +58,7 @@ async fn cancellable<T>(
     };
     tokio::select! {
         biased;
-        _ = rx => Err(PgWireError::QueryCanceled),
+        Ok(()) = rx => Err(PgWireError::QueryCanceled),
         result = work => result,
     }
 }
