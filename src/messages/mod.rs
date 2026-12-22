@@ -624,6 +624,8 @@ mod test {
             Authentication::Ok,
             Authentication::CleartextPassword,
             Authentication::KerberosV5,
+            Authentication::GSSAPI,
+            Authentication::GSSAPIContinue(Bytes::from("kitties")),
             Authentication::SASLContinue(Bytes::from("hello")),
             Authentication::SASLFinal(Bytes::from("world")),
         ];
@@ -947,6 +949,17 @@ mod test {
             .unwrap();
         assert_eq!(buffer.remaining(), 0);
         assert_eq!(password, item2.into_password().unwrap());
+
+        let gss = GSSResponse::new(Bytes::from_static(b"cutie"));
+        let mut buffer = BytesMut::new();
+        gss.encode(&mut buffer).unwrap();
+        assert!(buffer.remaining() > 0);
+
+        let item2 = PasswordMessageFamily::decode(&mut buffer, &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(buffer.remaining(), 0);
+        assert_eq!(gss, item2.into_gss_response().unwrap());
 
         let saslinitialresp =
             SASLInitialResponse::new("SCRAM-SHA-256".to_owned(), Some(Bytes::from_static(b"abc")));

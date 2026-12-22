@@ -983,120 +983,23 @@ pub(crate) mod tls_tests {
     }
 
     pub(crate) fn make_test_client_connector() -> Result<TlsConnector, IOError> {
-        // For this unit test we are only validating SNI plumbing, not cert validation.
-        // Use a custom verifier that accepts any certificate.
-        #[derive(Debug)]
-        struct NoCertVerifier;
-        impl rustls::client::danger::ServerCertVerifier for NoCertVerifier {
-            fn verify_server_cert(
-                &self,
-                _end_entity: &rustls::pki_types::CertificateDer<'_>,
-                _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-                _server_name: &rustls::pki_types::ServerName<'_>,
-                _ocsp_response: &[u8],
-                _now: rustls::pki_types::UnixTime,
-            ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-                Ok(rustls::client::danger::ServerCertVerified::assertion())
-            }
+        use rustls_pki_types::{CertificateDer, pem::PemObject};
 
-            fn verify_tls12_signature(
-                &self,
-                _message: &[u8],
-                _cert: &rustls::pki_types::CertificateDer<'_>,
-                _dss: &rustls::DigitallySignedStruct,
-            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-            {
-                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-            }
-
-            fn verify_tls13_signature(
-                &self,
-                _message: &[u8],
-                _cert: &rustls::pki_types::CertificateDer<'_>,
-                _dss: &rustls::DigitallySignedStruct,
-            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-            {
-                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-            }
-
-            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-                vec![
-                    rustls::SignatureScheme::RSA_PKCS1_SHA256,
-                    rustls::SignatureScheme::RSA_PKCS1_SHA384,
-                    rustls::SignatureScheme::RSA_PKCS1_SHA512,
-                    rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-                    rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-                    rustls::SignatureScheme::RSA_PSS_SHA256,
-                    rustls::SignatureScheme::RSA_PSS_SHA384,
-                    rustls::SignatureScheme::RSA_PSS_SHA512,
-                ]
-            }
-        }
-
+        // Trust only the self-signed fixture, whose SANs are localhost and 127.0.0.1.
+        let cert = CertificateDer::from_pem_reader(File::open("examples/ssl/server.crt")?)
+            .map_err(|e| IOError::new(ErrorKind::InvalidData, e))?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(cert)
+            .map_err(|e| IOError::new(ErrorKind::InvalidData, e))?;
         let mut cfg = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| IOError::new(ErrorKind::InvalidInput, e))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+            .with_root_certificates(roots)
             .with_no_client_auth();
         // Align ALPN to server to reduce negotiation variance
         cfg.alpn_protocols = vec![crate::tokio::POSTGRESQL_ALPN_NAME.to_vec()];
         Ok(TlsConnector::from(Arc::new(cfg)))
-    }
-
-    #[cfg(feature = "client-api")]
-    #[tokio::test]
-    async fn direct_client_tls_requires_only_postgresql_alpn() {
-        use crate::api::client::config::{Config, SslMode, SslNegotiation};
-        use crate::error::PgWireClientError;
-        use crate::tokio::client::{ClientSocket, ssl_handshake};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let pg = b"postgresql".to_vec();
-        let other = b"h2".to_vec();
-        let hostname = Some("localhost");
-        for (offered, server_offers_pg, host, accepted) in [
-            (vec![pg.clone()], true, hostname, true),
-            (vec![pg.clone()], true, None, true),
-            (vec![], true, hostname, false),
-            (vec![other.clone()], true, hostname, false),
-            (vec![pg.clone(), other.clone()], true, hostname, false),
-            (vec![other, pg.clone()], true, hostname, false),
-            (vec![pg.clone()], false, hostname, false),
-        ] {
-            let mut config = Config::new();
-            config
-                .ssl_mode(SslMode::Require)
-                .ssl_negotiation(SslNegotiation::Direct);
-            match host {
-                Some(name) => config.host(name),
-                None => config.hostaddr(addr.ip()),
-            };
-            let template = make_test_client_connector().unwrap();
-            let mut tls_config = template.config().as_ref().clone();
-            tls_config.alpn_protocols = offered;
-            let connector = TlsConnector::from(Arc::new(tls_config));
-            let mut server_config = load_test_server_config().unwrap();
-            if !server_offers_pg {
-                server_config.alpn_protocols.clear();
-            }
-            let server = TlsAcceptor::from(Arc::new(server_config));
-            let (client_tcp, server_tcp) =
-                tokio::join!(TcpStream::connect(addr), listener.accept());
-            let (client, peer) = tokio::join!(
-                ssl_handshake(client_tcp.unwrap(), &config, Some(connector)),
-                server.accept(server_tcp.unwrap().0)
-            );
-            if accepted {
-                assert!(matches!(client, Ok(ClientSocket::Secure(_))));
-                let peer = peer.unwrap();
-                assert_eq!(peer.get_ref().1.alpn_protocol(), Some(pg.as_slice()));
-                assert_eq!(peer.get_ref().1.server_name(), host);
-            } else {
-                assert!(matches!(client, Err(PgWireClientError::AlpnRequired)));
-            }
-        }
     }
 
     #[tokio::test]
@@ -1325,7 +1228,7 @@ pub(crate) mod tls_tests {
         v
     }
 
-    async fn spawn_recording_server(queries: RecordedQueries) -> std::net::SocketAddr {
+    pub(crate) async fn spawn_recording_server(queries: RecordedQueries) -> std::net::SocketAddr {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");

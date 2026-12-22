@@ -262,6 +262,9 @@ pub(crate) fn into_row_description(fields: &[FieldInfo]) -> RowDescription {
     RowDescription::new(fields.iter().map(Into::into).collect())
 }
 
+/// Yield periodically while fetching or sending always-ready rows so cancellation can run.
+pub(crate) const ROW_YIELD_INTERVAL: usize = 1024;
+
 /// Type alias for a boxed, pinned, sendable stream of data rows.
 pub type SendableRowStream = Pin<Box<dyn Stream<Item = PgWireResult<DataRow>> + Send>>;
 

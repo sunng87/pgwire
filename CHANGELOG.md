@@ -5,7 +5,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased] - ReleaseDate
+
+### Changed
+
+- Breaking: text format `f32`/`f64` infinities are now `Infinity` /
+  `-Infinity`, as
+  PostgreSQL sends them, instead of `inf` / `-inf`. `FromSqlText` already
+  accepts both. [#512]
+
+### Fixed
+
+- Text format `f32`/`f64` output (`ToSqlText`, including array elements) now
+  matches PostgreSQL's `float4out`/`float8out` for every `extra_float_digits`
+  setting: scientific notation such as `1e+15` and `1e-05` outside the
+  fixed-notation range, no trailing `.0`, the sign of `-0` kept, and `%g`
+  rounding and precision when `extra_float_digits <= 0`. [#512]
+
+## [0.44.0] - 2026-12-20
 
 ### Added
 

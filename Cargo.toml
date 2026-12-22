@@ -1,6 +1,6 @@
 [package]
 name = "pgwire"
-version = "0.43.0"
+version = "0.44.0"
 edition = "2024"
 authors = ["Ning Sun <sunng@pm.me>"]
 license = "MIT/Apache-2.0"
@@ -231,6 +231,10 @@ required-features = ["server-api"]
 
 [[test]]
 name = "fatal_error_test"
+required-features = ["server-api"]
+
+[[test]]
+name = "query_cancel_test"
 required-features = ["server-api"]
 
 [[example]]
