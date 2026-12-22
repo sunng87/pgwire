@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::channel::oneshot;
-use futures::future::{Either, select};
 use futures::sink::{Sink, SinkExt};
 use futures::stream::StreamExt;
 
@@ -48,12 +47,29 @@ where
     Some(handle.start_query().await)
 }
 
+// Reuse one receiver through execution and row delivery for this Query or
+// Execute. Prefer cancellation when the stream is also ready.
+async fn cancellable<T>(
+    cancel_rx: &mut Option<oneshot::Receiver<()>>,
+    work: impl Future<Output = PgWireResult<T>>,
+) -> PgWireResult<T> {
+    let Some(rx) = cancel_rx else {
+        return work.await;
+    };
+    tokio::select! {
+        biased;
+        _ = rx => Err(PgWireError::QueryCanceled),
+        result = work => result,
+    }
+}
+
 /// handler for processing simple query.
 #[async_trait]
 pub trait SimpleQueryHandler: Send + Sync {
     /// Executed on `Query` request arrived. This is how postgres respond to
     /// simple query. The default implementation calls `do_query` with the
-    /// incoming query string.
+    /// incoming query string. With a registered [`ConnectionHandle`], cancellation
+    /// covers both `do_query` and streaming the returned rows.
     ///
     /// This handle checks empty query by default, if the query string is empty
     /// or contains only semicolons and whitespace (e.g. `;`, `;;`, `;;;`), it
@@ -96,15 +112,8 @@ pub trait SimpleQueryHandler: Send + Sync {
                 .feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse))
                 .await?;
         } else {
-            let cancel_rx = get_cancel_receiver(client).await;
-            let resp = if let Some(cancel_rx) = cancel_rx {
-                match select(self.do_query(client, &query_string), cancel_rx).await {
-                    Either::Left((result, _)) => result,
-                    Either::Right(_) => Err(PgWireError::QueryCanceled),
-                }
-            } else {
-                self.do_query(client, &query_string).await
-            }?;
+            let mut cancel_rx = get_cancel_receiver(client).await;
+            let resp = cancellable(&mut cancel_rx, self.do_query(client, &query_string)).await?;
             for r in resp {
                 match r {
                     Response::EmptyQuery => {
@@ -113,7 +122,8 @@ pub trait SimpleQueryHandler: Send + Sync {
                             .await?;
                     }
                     Response::Query(results) => {
-                        send_query_response(client, results, true).await?;
+                        cancellable(&mut cancel_rx, send_query_response(client, results, true))
+                            .await?;
                     }
                     Response::Execution(tag) => {
                         send_execution_response(client, tag).await?;
@@ -263,6 +273,8 @@ pub trait ExtendedQueryHandler: Send + Sync {
     /// The default implementation delegates the query to `self::do_query` and
     /// sends response messages according to `Response` from `self::do_query`.
     /// Empty portals answer `EmptyQueryResponse` and never reach `do_query`.
+    /// With a registered [`ConnectionHandle`], each `Execute` is cancellable,
+    /// including when fetching more rows from a suspended portal.
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -307,20 +319,18 @@ pub trait ExtendedQueryHandler: Send + Sync {
             }
             None => return Err(PgWireError::PortalNotFound(portal_name.to_owned())),
         };
+        // Each Execute needs its own receiver, even when resuming a portal.
+        let mut cancel_rx = get_cancel_receiver(client).await;
         // Execute query if the portal hasn't been started yet
         let needs_fetch = if matches!(
             portal.state().lock().await.deref(),
             PortalExecutionState::Initial
         ) {
-            let cancel_rx = get_cancel_receiver(client).await;
-            let resp = if let Some(cancel_rx) = cancel_rx {
-                match select(self.do_query(client, portal.as_ref(), max_rows), cancel_rx).await {
-                    Either::Left((result, _)) => result,
-                    Either::Right(_) => Err(PgWireError::QueryCanceled),
-                }
-            } else {
-                self.do_query(client, portal.as_ref(), max_rows).await
-            }?;
+            let resp = cancellable(
+                &mut cancel_rx,
+                self.do_query(client, portal.as_ref(), max_rows),
+            )
+            .await?;
 
             match resp {
                 Response::Query(results) => {
@@ -380,24 +390,27 @@ pub trait ExtendedQueryHandler: Send + Sync {
 
         // Fetch rows from the portal and send to client
         if needs_fetch {
-            let fetch_result = portal.fetch(max_rows).await?;
-            let mut response = fetch_result.response;
-            let command_tag = response.command_tag().to_owned();
-            let mut row_count = 0;
-            while let Some(row) = response.data_rows().next().await {
-                client.feed(PgWireBackendMessage::DataRow(row?)).await?;
-                row_count += 1;
+            let fetch = async {
+                let result = portal.fetch(max_rows).await?;
+                let tag = feed_rows(client, result.response).await?;
+                let completion = if result.suspended {
+                    PgWireBackendMessage::PortalSuspended(PortalSuspended)
+                } else {
+                    PgWireBackendMessage::CommandComplete(tag.into())
+                };
+                client.feed(completion).await?;
+                Ok(())
+            };
+            if let Err(err) = cancellable(&mut cancel_rx, fetch).await {
+                if matches!(err, PgWireError::QueryCanceled) {
+                    // Drop the stream even if another Arc keeps the portal alive.
+                    *portal.state.lock().await = PortalExecutionState::Finished;
+                    client.portal_store().rm_portal(portal_name);
+                }
+                return Err(err);
             }
-            if fetch_result.suspended {
-                client
-                    .send(PgWireBackendMessage::PortalSuspended(PortalSuspended))
-                    .await?;
-            } else {
-                let tag = Tag::new(&command_tag).with_rows(row_count);
-                client
-                    .send(PgWireBackendMessage::CommandComplete(tag.into()))
-                    .await?;
-            }
+            // Once the completion is queued, don't race its flush against cancel.
+            client.flush().await?;
         }
 
         if !matches!(client.state(), PgWireConnectionState::CopyInProgress(_)) {
@@ -611,12 +624,6 @@ where
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    let QueryResponse {
-        command_tag,
-        row_schema,
-        mut data_rows,
-    } = results;
-
     // Simple query has row_schema in query response. For extended query,
     // row_schema is returned as response of `Describe`.
     //
@@ -625,25 +632,35 @@ where
     // for simple queries, `on_sync`/`on_flush` for extended). With TCP_NODELAY on,
     // each `send` flush is its own `sendto`/segment.
     if send_describe {
-        let row_desc = into_row_description(&row_schema);
+        let row_desc = into_row_description(&results.row_schema);
         client
             .feed(PgWireBackendMessage::RowDescription(row_desc))
             .await?;
     }
 
-    let mut rows = 0;
-    while let Some(row) = data_rows.next().await {
-        let row = row?;
-        rows += 1;
-        client.feed(PgWireBackendMessage::DataRow(row)).await?;
-    }
-
-    let tag = Tag::new(&command_tag).with_rows(rows);
+    let tag = feed_rows(client, results).await?;
     client
         .feed(PgWireBackendMessage::CommandComplete(tag.into()))
         .await?;
 
     Ok(())
+}
+
+async fn feed_rows<C>(client: &mut C, mut response: QueryResponse) -> PgWireResult<Tag>
+where
+    C: Sink<PgWireBackendMessage> + Unpin,
+    PgWireError: From<C::Error>,
+{
+    let mut rows = 0;
+    while let Some(row) = response.data_rows.next().await {
+        client.feed(PgWireBackendMessage::DataRow(row?)).await?;
+        rows += 1;
+        if rows % 1024 == 0 {
+            // An always-ready stream and sink may otherwise starve cancellation.
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(Tag::new(&response.command_tag).with_rows(rows))
 }
 
 /// Sends up to `max_rows` from the query response, returning `true` if more rows remain.

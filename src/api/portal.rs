@@ -222,6 +222,11 @@ impl<S: Clone> Portal<S> {
                 while max_rows == 0 || rows.len() < max_rows {
                     if let Some(row) = data_rows.next().await {
                         rows.push(row?);
+                        // Let cancellation run even if an unbounded fetch never
+                        // has to wait for its next row.
+                        if rows.len() % 1024 == 0 {
+                            tokio::task::yield_now().await;
+                        }
                     } else {
                         suspended = false;
                         break;
