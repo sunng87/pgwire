@@ -9,6 +9,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Breaking: `Portal::fetch` now returns a `QueryResponse` whose rows are
+  pulled lazily from the portal, and `FetchResult` is removed. Rows are
+  consumed only as they are sent, and cancelling or dropping the stream
+  partway finishes the portal instead of leaving it resumable past rows that
+  were never delivered. The portal is suspended again only if the stream
+  yields `max_rows` rows and is then polled to its end; call the new
+  `Portal::is_suspended` after dropping the stream to choose between
+  `PortalSuspended` and `CommandComplete`.
+- Breaking: `send_partial_query_response` is removed. Store the response in
+  a `Portal` and use `Portal::fetch`, which never leaves a portal resumable
+  past rows that were not delivered.
 - Breaking: text format `f32`/`f64` infinities are now `Infinity` /
   `-Infinity`, as
   PostgreSQL sends them, instead of `inf` / `-inf`. `FromSqlText` already
