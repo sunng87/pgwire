@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
 use std::io::{Error as IOError, ErrorKind};
 use std::net::SocketAddr;
 #[cfg(unix)]
@@ -150,8 +151,11 @@ impl Sink<PgWireFrontendMessage> for PgWireClient {
 }
 
 impl PgWireClient {
-    /// Connect to server via TCP, optional TLS, and performance Postgres
-    /// startup process.
+    /// Connect to the server and perform PostgreSQL startup.
+    ///
+    /// For TCP connections, `sslmode=require` needs a TLS connector. Direct
+    /// TLS also requires `sslmode=require` and an ALPN offer of `postgresql` only.
+    /// Unix domain sockets do not use TLS.
     pub async fn connect<S>(
         config: Arc<Config>,
         mut startup_handler: S,
@@ -384,6 +388,7 @@ async fn connect_tls(
 ) -> PgWireClientResult<ClientSocket> {
     use crate::api::client::config::SslNegotiation;
     let direct = config.ssl_negotiation == SslNegotiation::Direct;
+    // Direct TLS requires exactly one ALPN protocol in the client offer.
     if direct && tls_connector.config().alpn_protocols.as_slice() != [super::POSTGRESQL_ALPN_NAME] {
         return Err(PgWireClientError::AlpnRequired);
     }
@@ -403,24 +408,35 @@ async fn connect_tls(
     Ok(ClientSocket::Secure(Box::new(tls_stream)))
 }
 
-#[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
-pub(crate) async fn ssl_handshake(
+async fn ssl_handshake(
     socket: TcpStream,
     config: &Config,
     tls_connector: Option<TlsConnector>,
 ) -> PgWireClientResult<ClientSocket> {
     use crate::api::client::config::{SslMode, SslNegotiation};
-    use crate::messages::response::SslResponse;
 
-    // ssl is disabled on client side
-    if config.ssl_mode == SslMode::Disable {
-        return Ok(ClientSocket::Plain(socket));
+    if config.ssl_negotiation == SslNegotiation::Direct && config.ssl_mode != SslMode::Require {
+        return Err(PgWireClientError::InvalidConfig(
+            "sslnegotiation=direct requires sslmode=require".into(),
+        ));
     }
 
-    if let Some(tls_connector) = tls_connector {
-        if config.ssl_negotiation == SslNegotiation::Direct {
-            connect_tls(socket, config, tls_connector).await
-        } else {
+    match (config.ssl_mode, tls_connector) {
+        (SslMode::Disable, _) | (SslMode::Prefer, None) => Ok(ClientSocket::Plain(socket)),
+        (SslMode::Require, None) => Err(PgWireClientError::InvalidConfig(
+            "sslmode=require needs a TLS connector".into(),
+        )),
+        // Without a TLS backend, TlsConnector is an empty enum.
+        #[cfg(not(any(feature = "_ring", feature = "_aws-lc-rs")))]
+        (_, Some(connector)) => match connector {},
+        #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+        (_, Some(tls_connector)) => {
+            use crate::messages::response::SslResponse;
+
+            if config.ssl_negotiation == SslNegotiation::Direct {
+                return connect_tls(socket, config, tls_connector).await;
+            }
+
             let mut socket = Framed::new(socket, PgWireMessageClientCodec::default());
             // postgres ssl handshake
             socket
@@ -451,21 +467,10 @@ pub(crate) async fn ssl_handshake(
                 Err(IOError::new(ErrorKind::ConnectionAborted, "Expect SslResponse").into())
             }
         }
-    } else {
-        Ok(ClientSocket::Plain(socket))
     }
 }
 
-#[cfg(not(any(feature = "_ring", feature = "_aws-lc-rs")))]
-pub(crate) async fn ssl_handshake(
-    socket: ClientSocket,
-    _config: &Config,
-    _tls_connector: Option<TlsConnector>,
-) -> PgWireClientResult<ClientSocket> {
-    Ok(socket)
-}
-
-/// Establish a framed connection to the server: TCP (optionually upgraded to
+/// Establish a framed connection to the server: TCP (optionally upgraded to
 /// TLS) or Unix domain socket. Shared by [`PgWireClient::connect`] (which then
 /// runs startup) and [`PgWireClient::cancel`] (which sends a `CancelRequest`
 /// instead of a `Startup`).
@@ -532,21 +537,27 @@ mod tests {
     use async_trait::async_trait;
     use tokio::net::TcpListener;
 
-    use super::PgWireClient;
+    use super::{ClientSocket, PgWireClient};
     use crate::api::PgWireServerHandlers;
     use crate::api::client::ClientInfo;
     use crate::api::client::auth::DefaultStartupHandler;
-    use crate::api::client::config::Config;
+    use crate::api::client::config::{Config, SslMode, SslNegotiation};
     use crate::api::client::query::DefaultSimpleQueryHandler;
     use crate::api::query::SimpleQueryHandler as ServerSimpleQueryHandler;
     use crate::api::results::{Response, Tag};
     use crate::api::store::PortalStore;
     use crate::api::{ClientInfo as ServerClientInfo, ClientPortalStore};
-    use crate::error::{ErrorInfo, PgWireResult, SEVERITY_ERROR};
+    use crate::error::{ErrorInfo, PgWireClientError, PgWireResult, SEVERITY_ERROR};
     use crate::messages::ProtocolVersion;
     use crate::messages::response::TransactionStatus;
     use crate::messages::startup::SecretKey;
     use crate::tokio::server::process_socket;
+    #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+    use crate::tokio::server::tls_tests::{
+        load_test_server_config, make_test_client_connector, spawn_recording_server,
+    };
+    #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+    use crate::tokio::{TlsAcceptor, TlsConnector};
 
     struct TestHandlers;
 
@@ -600,6 +611,149 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn tcp_without_connector_respects_ssl_mode() {
+        let port = spawn_test_server(Arc::new(TestHandlers)).await;
+        for (negotiation, mode, allow_plaintext) in [
+            (SslNegotiation::Postgres, SslMode::Disable, true),
+            (SslNegotiation::Postgres, SslMode::Prefer, true),
+            (SslNegotiation::Postgres, SslMode::Require, false),
+            (SslNegotiation::Direct, SslMode::Disable, false),
+            (SslNegotiation::Direct, SslMode::Prefer, false),
+            (SslNegotiation::Direct, SslMode::Require, false),
+        ] {
+            let mut config = Config::new();
+            config
+                .host("127.0.0.1")
+                .port(port)
+                .ssl_negotiation(negotiation)
+                .ssl_mode(mode);
+            let result = super::connect_socket(&config, None).await;
+            if allow_plaintext {
+                assert!(matches!(result.unwrap().get_ref(), ClientSocket::Plain(_)));
+            } else {
+                assert!(
+                    matches!(result, Err(PgWireClientError::InvalidConfig(_))),
+                    "{negotiation:?} with {mode:?} must not allow plaintext"
+                );
+            }
+        }
+    }
+
+    #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+    #[tokio::test]
+    async fn direct_tls_rejects_optional_modes_even_with_a_connector() {
+        let port = spawn_test_server(Arc::new(TestHandlers)).await;
+        let connector = make_test_client_connector().unwrap();
+        for mode in [SslMode::Disable, SslMode::Prefer] {
+            let mut config = Config::new();
+            config
+                .host("127.0.0.1")
+                .port(port)
+                .ssl_negotiation(SslNegotiation::Direct)
+                .ssl_mode(mode);
+            assert!(matches!(
+                super::connect_socket(&config, Some(connector.clone())).await,
+                Err(PgWireClientError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+    #[tokio::test]
+    async fn direct_client_tls_requires_only_postgresql_alpn() {
+        use tokio::net::TcpStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pg = b"postgresql".to_vec();
+        let other = b"h2".to_vec();
+        let hostname = Some("localhost");
+        for (offered, server_offers_pg, host, accepted) in [
+            (vec![pg.clone()], true, hostname, true),
+            (vec![pg.clone()], true, None, true),
+            (vec![], true, hostname, false),
+            (vec![other.clone()], true, hostname, false),
+            (vec![pg.clone(), other.clone()], true, hostname, false),
+            (vec![other, pg.clone()], true, hostname, false),
+            (vec![pg.clone()], false, hostname, false),
+        ] {
+            let mut config = Config::new();
+            config
+                .ssl_mode(SslMode::Require)
+                .ssl_negotiation(SslNegotiation::Direct);
+            match host {
+                Some(name) => config.host(name),
+                None => config.hostaddr(addr.ip()),
+            };
+            let template = make_test_client_connector().unwrap();
+            let mut tls_config = template.config().as_ref().clone();
+            tls_config.alpn_protocols = offered;
+            let connector = TlsConnector::from(Arc::new(tls_config));
+            let mut server_config = load_test_server_config().unwrap();
+            if !server_offers_pg {
+                server_config.alpn_protocols.clear();
+            }
+            let server = TlsAcceptor::from(Arc::new(server_config));
+            let (client_tcp, server_tcp) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (client, peer) = tokio::join!(
+                super::ssl_handshake(client_tcp.unwrap(), &config, Some(connector)),
+                server.accept(server_tcp.unwrap().0)
+            );
+            if accepted {
+                assert!(matches!(client, Ok(ClientSocket::Secure(_))));
+                let peer = peer.unwrap();
+                assert_eq!(peer.get_ref().1.alpn_protocol(), Some(pg.as_slice()));
+                assert_eq!(peer.get_ref().1.server_name(), host);
+            } else {
+                assert!(matches!(client, Err(PgWireClientError::AlpnRequired)));
+            }
+        }
+    }
+
+    #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+    #[tokio::test]
+    async fn postgres_tls_without_alpn_verifies_host_over_hostaddr() {
+        use std::io::ErrorKind;
+
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr = spawn_recording_server(queries.clone()).await;
+        let template = make_test_client_connector().unwrap();
+        let mut tls = template.config().as_ref().clone();
+        tls.alpn_protocols.clear();
+        let connector = TlsConnector::from(Arc::new(tls));
+        let connect = |host: &str| {
+            let mut config = Config::new();
+            config
+                .host(host)
+                .hostaddr(addr.ip())
+                .port(addr.port())
+                .user("pgwire")
+                .ssl_mode(SslMode::Require);
+            PgWireClient::connect(
+                Arc::new(config),
+                DefaultStartupHandler::new(),
+                Some(connector.clone()),
+            )
+        };
+
+        let mut client = connect("localhost").await.unwrap();
+        client
+            .simple_query(DefaultSimpleQueryHandler::new(), "SELECT 1")
+            .await
+            .unwrap();
+        assert_eq!(
+            *queries.lock().unwrap(),
+            [("SELECT 1".to_owned(), true, Some("localhost".to_owned()))]
+        );
+        // The IP is on the certificate, but it must not override a mismatched host.
+        assert!(matches!(
+            connect("wrong.invalid").await,
+            Err(PgWireClientError::IoError(e)) if e.kind() == ErrorKind::InvalidData
+        ));
     }
 
     #[tokio::test]
