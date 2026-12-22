@@ -403,11 +403,9 @@ pub trait ExtendedQueryHandler: Send + Sync {
                 Ok(())
             };
             if let Err(err) = cancellable(&mut cancel_rx, fetch).await {
-                if matches!(err, PgWireError::QueryCanceled) {
-                    // Drop the stream even if another Arc keeps the portal alive.
-                    *portal.state.lock().await = PortalExecutionState::Finished;
-                    client.portal_store().rm_portal(portal_name);
-                }
+                // Drop the stream even if another Arc keeps the portal alive.
+                *portal.state.lock().await = PortalExecutionState::Finished;
+                client.portal_store().rm_portal(portal_name);
                 return Err(err);
             }
             // Once the completion is queued, don't race its flush against cancel.
