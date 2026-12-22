@@ -1,5 +1,4 @@
 use std::fmt::Debug;
-use std::ops::DerefMut;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -8,7 +7,7 @@ use postgres_types::FromSqlOwned;
 use tokio::sync::Mutex;
 
 use crate::api::Type;
-use crate::api::results::QueryResponse;
+use crate::api::results::{QueryResponse, ROW_YIELD_INTERVAL};
 use crate::error::{PgWireError, PgWireResult};
 use crate::messages::data::FORMAT_CODE_BINARY;
 use crate::messages::extendedquery::Bind;
@@ -203,16 +202,24 @@ impl<S: Clone> Portal<S> {
     ///
     /// Returns an error if the portal is in `Initial` state (call
     /// [`start()`](Self::start) first) or if the stream yields an error.
+    ///
+    /// Once fetching begins, dropping the fetch future or encountering a stream
+    /// error finishes the portal. A partially consumed batch cannot be resumed.
     pub async fn fetch(&self, max_rows: usize) -> PgWireResult<FetchResult> {
         let mut state = self.state.lock().await;
 
-        match state.deref_mut() {
-            PortalExecutionState::Initial => Err(PgWireError::PortalNotStarted),
+        // Own the stream across awaits so cancellation drops it. Only a
+        // successful partial fetch puts it back for the next caller.
+        match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
+            PortalExecutionState::Initial => {
+                *state = PortalExecutionState::Initial;
+                Err(PgWireError::PortalNotStarted)
+            }
             PortalExecutionState::Finished => Ok(FetchResult {
                 response: QueryResponse::new(Arc::new(vec![]), futures::stream::empty()),
                 suspended: false,
             }),
-            PortalExecutionState::Suspended(response) => {
+            PortalExecutionState::Suspended(mut response) => {
                 let command_tag = response.command_tag().to_owned();
                 let row_schema = response.row_schema();
                 let data_rows = response.data_rows();
@@ -224,7 +231,7 @@ impl<S: Clone> Portal<S> {
                         rows.push(row?);
                         // Let cancellation run even if an unbounded fetch never
                         // has to wait for its next row.
-                        if rows.len() % 1024 == 0 {
+                        if rows.len() % ROW_YIELD_INTERVAL == 0 {
                             tokio::task::yield_now().await;
                         }
                     } else {
@@ -233,8 +240,8 @@ impl<S: Clone> Portal<S> {
                     }
                 }
 
-                if !suspended {
-                    *state = PortalExecutionState::Finished;
+                if suspended {
+                    *state = PortalExecutionState::Suspended(response);
                 }
 
                 let result_response = QueryResponse {

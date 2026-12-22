@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::{FutureExt, Sink, Stream, channel::mpsc, poll, stream};
-use tokio::io::{DuplexStream, duplex};
+use tokio::io::{AsyncReadExt, DuplexStream, duplex};
 use tokio_util::codec::Framed;
 
-use pgwire::api::portal::Portal;
+use pgwire::api::portal::{Portal, PortalExecutionState};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
-use pgwire::api::results::{QueryResponse, Response};
+use pgwire::api::results::{QueryResponse, Response, Tag};
 use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
 use pgwire::api::store::PortalStore;
 use pgwire::api::{
@@ -21,6 +21,7 @@ use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::data::DataRow;
 use pgwire::messages::extendedquery::Execute;
+use pgwire::messages::response::TransactionStatus;
 use pgwire::messages::simplequery::Query;
 use pgwire::tokio::server::{PgWireMessageServerCodec, process_error};
 
@@ -38,13 +39,19 @@ impl StreamingHandler {
 
 #[async_trait]
 impl SimpleQueryHandler for StreamingHandler {
-    async fn do_query<C>(&self, _: &mut C, _: &str) -> PgWireResult<Vec<Response>>
+    async fn do_query<C>(&self, _: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
         PgWireError: From<C::Error>,
     {
-        Ok(vec![self.response()])
+        let mut responses = match query {
+            "BEGIN; SELECT 1" => vec![Response::TransactionStart(Tag::new("BEGIN"))],
+            "COMMIT; SELECT 1" => vec![Response::TransactionEnd(Tag::new("COMMIT"))],
+            _ => vec![],
+        };
+        responses.push(self.response());
+        Ok(responses)
     }
 }
 
@@ -115,6 +122,51 @@ async fn cancel_simple_stream_and_reuse_connection() {
         .on_query(&mut client, Query::new("SELECT 1 WHERE FALSE".into()))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_after_transaction_boundary_reports_correct_ready_status() {
+    use TransactionStatus::{Error, Idle, Transaction};
+    for (query, initial, expected) in [
+        ("BEGIN; SELECT 1", Idle, Error),
+        ("COMMIT; SELECT 1", Transaction, Idle),
+    ] {
+        let (io, mut peer) = duplex(4096);
+        let (mut client, handle) = client(io);
+        client.set_transaction_status(initial);
+        let handler = StreamingHandler::new(stream::pending());
+        let err = cancel(
+            &handle,
+            handler.on_query(&mut client, Query::new(query.into())),
+        )
+        .await;
+        process_error(&mut client, err, false).await.unwrap();
+        assert_eq!(client.transaction_status(), expected);
+        drop(client);
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert!(wire.ends_with(&[b'Z', 0, 0, 0, 5, expected as u8]));
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_direct_fetch_invalidates_the_cursor() {
+    // Stop either waiting for another row or yielding during a ready batch.
+    for available in [1, 2000] {
+        let stmt = StoredStatement::new("s".into(), "SELECT 1".to_owned(), vec![]);
+        let portal = Portal::new_cursor("p".into(), Arc::new(stmt));
+        let (tx, rx) = mpsc::unbounded();
+        for _ in 0..available {
+            tx.unbounded_send(Ok(DataRow::default())).unwrap();
+        }
+        portal.start(QueryResponse::new(Arc::default(), rx)).await;
+        assert!(portal.fetch(1500).now_or_never().is_none());
+        assert!(tx.is_closed());
+        assert!(matches!(
+            *portal.state.lock().await,
+            PortalExecutionState::Finished
+        ));
+    }
 }
 
 #[tokio::test]

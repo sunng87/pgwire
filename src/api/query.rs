@@ -9,7 +9,7 @@ use futures::sink::{Sink, SinkExt};
 use futures::stream::StreamExt;
 
 use super::portal::Portal;
-use super::results::{Tag, into_row_description};
+use super::results::{ROW_YIELD_INTERVAL, Tag, into_row_description};
 use super::stmt::{NoopQueryParser, QueryParser, StoredStatement};
 use super::store::{Entry, PortalStore};
 use super::{ClientInfo, ClientPortalStore, ConnectionHandle, DEFAULT_NAME, copy};
@@ -102,8 +102,6 @@ pub trait SimpleQueryHandler: Send + Sync {
         if !matches!(client.state(), super::PgWireConnectionState::ReadyForQuery) {
             return Err(PgWireError::NotReadyForQuery);
         }
-        let mut transaction_status = client.transaction_status();
-
         client.set_state(super::PgWireConnectionState::QueryInProgress);
         let query_string = query.query;
 
@@ -128,19 +126,23 @@ pub trait SimpleQueryHandler: Send + Sync {
                     Response::Execution(tag) => {
                         send_execution_response(client, tag).await?;
                     }
+                    // Persist each transition before the next statement can be
+                    // canceled: error recovery reads the status from the client.
                     Response::TransactionStart(tag) => {
                         send_execution_response(client, tag).await?;
-                        transaction_status = transaction_status.to_in_transaction_state();
+                        client.set_transaction_status(
+                            client.transaction_status().to_in_transaction_state(),
+                        );
                     }
                     Response::TransactionEnd(tag) => {
                         send_execution_response(client, tag).await?;
-                        transaction_status = transaction_status.to_idle_state();
+                        client.set_transaction_status(client.transaction_status().to_idle_state());
                     }
                     Response::Error(e) => {
                         client
                             .feed(PgWireBackendMessage::ErrorResponse((*e).into()))
                             .await?;
-                        transaction_status = transaction_status.to_error_state();
+                        client.set_transaction_status(client.transaction_status().to_error_state());
                     }
                     Response::CopyIn(result) => {
                         copy::send_copy_in_response(client, result).await?;
@@ -164,8 +166,7 @@ pub trait SimpleQueryHandler: Send + Sync {
             // back to `ReadyForQuery`. This is the responsibility of of the
             // `on_copy_done` / `on_copy_fail`.
             client.set_state(super::PgWireConnectionState::ReadyForQuery);
-            client.set_transaction_status(transaction_status);
-            send_ready_for_query(client, transaction_status).await?;
+            send_ready_for_query(client, client.transaction_status()).await?;
         };
 
         Ok(())
@@ -655,7 +656,7 @@ where
     while let Some(row) = response.data_rows.next().await {
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
         rows += 1;
-        if rows % 1024 == 0 {
+        if rows % ROW_YIELD_INTERVAL == 0 {
             // An always-ready stream and sink may otherwise starve cancellation.
             tokio::task::yield_now().await;
         }
