@@ -170,11 +170,36 @@ impl<'a> FromSqlText<'a> for Vec<u8> {
     where
         Self: Sized,
     {
-        let data = input
-            .strip_prefix(b"\\x")
-            .ok_or("\\x prefix expected for bytea")?;
+        // PostgreSQL accepts bytea in both hex format (leading `\x`) and
+        // escape format, which `ToSqlText` already emits when
+        // `bytea_output = escape`: printable bytes as themselves, a
+        // backslash doubled, and every other byte as `\ooo` octal.
+        if let Some(data) = input.strip_prefix(b"\\x") {
+            return hex::decode(data).map_err(|e| e.to_string().into());
+        }
 
-        hex::decode(data).map_err(|e| e.to_string().into())
+        let mut result = Vec::with_capacity(input.len());
+        let mut i = 0;
+        while i < input.len() {
+            if input[i] != b'\\' {
+                result.push(input[i]);
+                i += 1;
+            } else if input.get(i + 1) == Some(&b'\\') {
+                result.push(b'\\');
+                i += 2;
+            } else {
+                let digits = input
+                    .get(i + 1..i + 4)
+                    .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)))
+                    .ok_or("invalid escape sequence in bytea")?;
+                let value = digits
+                    .iter()
+                    .fold(0u16, |acc, b| acc * 8 + u16::from(b - b'0'));
+                result.push(u8::try_from(value).map_err(|_| "octal escape out of range in bytea")?);
+                i += 4;
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -820,6 +845,38 @@ mod tests {
             Option::<bool>::from_sql_text(&Type::BOOL, sql_text, &FormatOptions::default())
                 .unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn test_from_sql_text_for_bytea_escape_format() {
+        // Hex format keeps working.
+        let result =
+            Vec::<u8>::from_sql_text(&Type::BYTEA, b"\\x68656c6c6f", &FormatOptions::default())
+                .unwrap();
+        assert_eq!(result, b"hello");
+
+        // Escape format (bytea_output = escape): printable bytes as-is,
+        // backslash doubled, other bytes as \ooo octal.
+        let result = Vec::<u8>::from_sql_text(
+            &Type::BYTEA,
+            b"abcklm*\\251T\\\\\\001",
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(result, [97, 98, 99, 107, 108, 109, 42, 169, 84, 92, 1]);
+
+        // Empty bytea in escape format.
+        let result =
+            Vec::<u8>::from_sql_text(&Type::BYTEA, b"", &FormatOptions::default()).unwrap();
+        assert_eq!(result, Vec::<u8>::new());
+
+        // Malformed escapes are rejected.
+        for invalid in [&b"abc\\"[..], b"abc\\12", b"abc\\xyz"] {
+            assert!(
+                Vec::<u8>::from_sql_text(&Type::BYTEA, invalid, &FormatOptions::default()).is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
     }
 
     #[test]
