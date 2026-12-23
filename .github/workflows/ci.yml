@@ -39,6 +39,8 @@ jobs:
       run: cargo clippy --all-targets --no-default-features --features server-api-ring -- -D warnings
     - name: Lint client api
       run: cargo clippy --all-targets --features client-api-aws-lc-rs -- -D warnings
+    - name: Lint OIDC validator
+      run: cargo clippy --all-targets --features simple-oidc-validator -- -D warnings
     - name: Lint with optional types
       run: cargo clippy --all-targets --no-default-features --features server-api,pg-type-postgis,pg-type-chrono,pg-type-jiff,pg-type-uuid -- -D warnings
 
@@ -68,6 +70,8 @@ jobs:
       run: cargo test --no-default-features --features server-api-ring
     - name: Run tests for client api
       run: cargo test --features client-api-aws-lc-rs
+    - name: Run tests for the OIDC validator
+      run: cargo test --features simple-oidc-validator simple_oidc_validator
     - name: Run check sqlite example
       run: cargo check --all-targets --features _sqlite,_bundled
 

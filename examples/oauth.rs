@@ -1,7 +1,14 @@
 /// This example shows how to use pgwire with OAuth.
 /// To connect with psql:
 /// 1. Install libpq-oauth: sudo apt-get install libpq-oauth
-/// 2. Execute: psql "postgres://postgres@localhost:5432/db?oauth_issuer=https://auth.example.com&oauth_client_id=my-app-client-id"
+/// 2. Connect, replacing `<token-sub>` with the `sub` claim of your token: the
+///    subject identifier your identity provider assigns to your account (an
+///    opaque UUID on Keycloak, for instance).
+///
+///    psql "postgres://<token-sub>@localhost:5432/db?oauth_issuer=http://localhost:8080/realms/postgres-realm&oauth_client_id=my-app-client-id"
+///
+///    The issuer is served over plain http in this example, which libpq only
+///    allows with PGOAUTHDEBUG=UNSAFE set.
 use std::fs::File;
 use std::io::{Error as IOError, ErrorKind};
 use std::sync::Arc;
@@ -49,6 +56,9 @@ impl PgWireServerHandlers for DummyProcessorFactory {
 #[tokio::main]
 pub async fn main() {
     let iss = "http://localhost:8080/realms/postgres-realm";
+    // The requested database user must equal the token's `sub` claim: the one
+    // claim the identity provider keeps unique and never reassigns.
+    // `preferred_username` and `email` are not used to authorize.
     let validator = SimpleOidcValidator::new(iss)
         .await
         .expect("Failed to create OIDC validator");

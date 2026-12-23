@@ -22,6 +22,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   fixed-notation range, no trailing `.0`, the sign of `-0` kept, and `%g`
   rounding and precision when `extra_float_digits <= 0`. [#512]
 
+### Security
+
+- `SimpleOidcValidator` (feature `simple-oidc-validator`) now authorizes a
+  connection only when the requested database user equals the token's `sub`
+  claim, the one claim OIDC guarantees to be unique and never reassigned. It
+  previously also accepted a matching `preferred_username` or `email`, which
+  end users choose at the identity provider and which may be unverified, so
+  any user of an identity provider with self-registration could log in as
+  another database user by setting those claims. `preferred_username` and
+  `email` are now returned in the validator result's `metadata` instead.
+
 ## [0.44.0] - 2026-12-20
 
 ### Added
