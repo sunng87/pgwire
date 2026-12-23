@@ -512,7 +512,6 @@ fn extract_array_elements_with_nulls(
     let mut in_quotes = false;
     let mut escape_next = false;
     let mut depth = 0; // For nested arrays
-    let mut seen_content = false;
 
     for ch in input.chars() {
         match ch {
@@ -522,10 +521,6 @@ fn extract_array_elements_with_nulls(
             '"' if !escape_next => {
                 in_quotes = !in_quotes;
                 current_quoted = true;
-                // helps to track we have seen some element but it is an empty string
-                if !in_quotes {
-                    seen_content = true
-                }
                 // Don't include the quotes in the output
             }
             '{' if !in_quotes && !escape_next => {
@@ -540,7 +535,6 @@ fn extract_array_elements_with_nulls(
                 // End of current element - include NULL values for Option types
                 elements.push((std::mem::take(&mut current), current_quoted));
                 current_quoted = false;
-                seen_content = false;
             }
             _ => {
                 current.push(ch);
@@ -550,7 +544,7 @@ fn extract_array_elements_with_nulls(
     }
 
     // Process the last element
-    if seen_content || !current.is_empty() {
+    if current_quoted || !current.is_empty() {
         elements.push((current, current_quoted));
     }
 
