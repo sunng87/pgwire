@@ -189,8 +189,15 @@ impl<'a> FromSqlText<'a> for SystemTime {
         Self: Sized,
     {
         let datetime = NaiveDateTime::from_sql_text(ty, value, format_options)?;
-        let system_time =
-            UNIX_EPOCH + Duration::from_millis(datetime.and_utc().timestamp_millis() as u64);
+        // PostgreSQL timestamps carry microsecond precision and may predate
+        // the Unix epoch, so keep the sign instead of casting to `u64`.
+        let micros = datetime.and_utc().timestamp_micros();
+        let system_time = if micros >= 0 {
+            UNIX_EPOCH.checked_add(Duration::from_micros(micros as u64))
+        } else {
+            UNIX_EPOCH.checked_sub(Duration::from_micros(micros.unsigned_abs()))
+        }
+        .ok_or("timestamp out of range for SystemTime")?;
 
         Ok(system_time)
     }
@@ -633,6 +640,32 @@ mod tests {
             .unwrap();
             assert_eq!(result, $expected);
         };
+    }
+
+    #[cfg(feature = "pg-type-chrono")]
+    #[test]
+    fn test_from_sql_text_for_system_time_pre_epoch_and_micros() {
+        let parsed = SystemTime::from_sql_text(
+            &Type::TIMESTAMP,
+            b"1960-01-01 00:00:00.123456",
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            UNIX_EPOCH.duration_since(parsed).unwrap(),
+            Duration::from_micros(315_619_199_876_544)
+        );
+
+        let parsed = SystemTime::from_sql_text(
+            &Type::TIMESTAMP,
+            b"2023-12-25 14:30:45.123456",
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.duration_since(UNIX_EPOCH).unwrap(),
+            Duration::from_micros(1_703_514_645_123_456)
+        );
     }
 
     #[test]
