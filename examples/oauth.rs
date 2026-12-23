@@ -56,12 +56,17 @@ impl PgWireServerHandlers for DummyProcessorFactory {
 #[tokio::main]
 pub async fn main() {
     let iss = "http://localhost:8080/realms/postgres-realm";
+    // The audience tokens must be issued for: this server's OAuth client_id at
+    // the issuer, the same value psql sends as `oauth_client_id` above. Tokens
+    // the issuer signed for other clients are rejected.
+    let client_id = "my-app-client-id";
     // The requested database user must equal the token's `sub` claim: the one
     // claim the identity provider keeps unique and never reassigns.
     // `preferred_username` and `email` are not used to authorize.
     let validator = SimpleOidcValidator::new(iss)
         .await
-        .expect("Failed to create OIDC validator");
+        .expect("Failed to create OIDC validator")
+        .with_audience(client_id);
 
     let oauth = Oauth::new(
         iss.to_string(),

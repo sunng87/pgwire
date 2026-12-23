@@ -50,6 +50,12 @@ struct Claims {
 
 /// A simple OIDC validator that works with most identity providers
 ///
+/// Tokens are checked for a valid signature from the issuer's JWKS, the
+/// configured issuer, the required scopes, the requested user, and the
+/// audience set with [`SimpleOidcValidator::with_audience`]. Call it after
+/// [`SimpleOidcValidator::new`]: until an audience is set, every token is
+/// rejected.
+///
 /// A connection is authorized when the requested database user equals the
 /// token's `sub` claim: the one claim OIDC Core (5.7) guarantees to be unique
 /// and never reassigned by the issuer. `preferred_username` and `email` are
@@ -58,6 +64,9 @@ struct Claims {
 #[derive(Debug)]
 pub struct SimpleOidcValidator {
     issuer: String,
+    /// The `aud` value tokens must carry. `None` until `with_audience` is
+    /// called; `validate` rejects every token then.
+    audience: Option<String>,
     client: reqwest::Client,
     key_cache: Arc<RwLock<HashMap<String, String>>>,
     jwks_uri: Arc<RwLock<Option<String>>>,
@@ -65,6 +74,9 @@ pub struct SimpleOidcValidator {
 
 impl SimpleOidcValidator {
     /// Creates a new validator by fetching the JWKS URI from the issuer's discovery endpoint.
+    ///
+    /// The validator rejects every token until an expected audience is set with
+    /// [`SimpleOidcValidator::with_audience`].
     pub async fn new(issuer: impl Into<String>) -> Result<Self, PgWireError> {
         let issuer = issuer.into();
         let client = reqwest::Client::new();
@@ -73,10 +85,27 @@ impl SimpleOidcValidator {
 
         Ok(Self {
             issuer,
+            audience: None,
             client,
             key_cache: Arc::new(RwLock::new(HashMap::new())),
             jwks_uri: Arc::new(RwLock::new(Some(uri))),
         })
+    }
+
+    /// Sets the audience tokens must have been issued for.
+    ///
+    /// `audience` is matched against the token's `aud` claim (a string or an
+    /// array of strings): the token must carry this value, and tokens without
+    /// an `aud` claim are rejected. Pass the value your identity provider puts
+    /// in `aud` for tokens meant for this server: its OAuth `client_id` for ID
+    /// tokens, or the resource indicator configured for access tokens.
+    ///
+    /// An issuer signs tokens for all of its clients with the same keys, so
+    /// without this check a token the issuer signed for another client, for the
+    /// same user, would be accepted here just the same.
+    pub fn with_audience(mut self, audience: impl Into<String>) -> Self {
+        self.audience = Some(audience.into());
+        self
     }
 
     async fn fetch_jwks_uri(client: &reqwest::Client, issuer: &str) -> Result<String, PgWireError> {
@@ -210,6 +239,15 @@ impl OauthValidator for SimpleOidcValidator {
         _issuer: &str,
         required_scopes: &str,
     ) -> PgWireResult<ValidatorModuleResult> {
+        let audience = self.audience.as_deref().ok_or_else(|| {
+            PgWireError::OAuthValidationError(
+                "no expected audience configured, refusing to authenticate; call \
+                 SimpleOidcValidator::with_audience with the `aud` value tokens are \
+                 issued for (typically this server's OAuth client_id)"
+                    .to_string(),
+            )
+        })?;
+
         let header = decode_header(token).map_err(|e| {
             PgWireError::OAuthValidationError(format!("Invalid token header: {}", e))
         })?;
@@ -222,7 +260,10 @@ impl OauthValidator for SimpleOidcValidator {
 
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.issuer]);
-        validation.validate_aud = false;
+        validation.set_audience(&[audience]);
+        // `validate_aud` only checks tokens that carry an `aud` claim, so the
+        // claim has to be required as well.
+        validation.set_required_spec_claims(&["exp", "aud"]);
 
         let token_data = decode::<Claims>(token, &key, &validation).map_err(|e| {
             PgWireError::OAuthValidationError(format!("Token validation failed: {}", e))
@@ -306,15 +347,27 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
     /// Exponent of `TEST_KEY_PEM` (65537), base64url without padding.
     const TEST_KEY_E: &str = "AQAB";
     const KID: &str = "test-key";
+
+    /// The audience of tokens meant for this server: its OAuth client_id.
+    const CLIENT_ID: &str = "pgwire-db-client";
     const SCOPES: &str = "openid email";
     /// 2100-01-01
     const EXP: u64 = 4102444800;
+
+    /// `aud` as identity providers emit it: a string, or an array of strings.
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Aud<'a> {
+        One(&'a str),
+        Many(Vec<&'a str>),
+    }
 
     /// The claims of a token, as an identity provider issues them.
     #[derive(Serialize)]
     struct TestClaims<'a> {
         iss: &'a str,
         sub: &'a str,
+        aud: Option<Aud<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         preferred_username: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -333,11 +386,13 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
         encode(&header, claims, &key).unwrap()
     }
 
-    /// Claims for `sub`, with the required scopes and no email or username.
-    fn claims<'a>(iss: &'a str, sub: &'a str) -> TestClaims<'a> {
+    /// Claims for `sub` and `aud`, with the required scopes and no email or
+    /// username.
+    fn claims<'a>(iss: &'a str, aud: Option<Aud<'a>>, sub: &'a str) -> TestClaims<'a> {
         TestClaims {
             iss,
             sub,
+            aud,
             preferred_username: None,
             email: None,
             email_verified: None,
@@ -382,10 +437,13 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
         issuer
     }
 
-    /// A validator, with its own identity provider.
+    /// A validator for `CLIENT_ID`, with its own identity provider.
     async fn validator() -> (SimpleOidcValidator, String) {
         let issuer = start_idp().await;
-        let validator = SimpleOidcValidator::new(issuer.clone()).await.unwrap();
+        let validator = SimpleOidcValidator::new(issuer.clone())
+            .await
+            .unwrap()
+            .with_audience(CLIENT_ID);
         (validator, issuer)
     }
 
@@ -398,10 +456,19 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
         OauthValidator::validate(validator, token, user, issuer, SCOPES).await
     }
 
+    /// The message of the `OAuthValidationError` that `validate` returns for a
+    /// rejected token.
+    fn rejection_message(err: PgWireError) -> String {
+        match err {
+            PgWireError::OAuthValidationError(message) => message,
+            other => panic!("expected OAuthValidationError, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
-    async fn test_token_for_requested_user_is_accepted() {
+    async fn test_token_for_configured_audience_is_accepted() {
         let (validator, issuer) = validator().await;
-        let token = mint(&claims(&issuer, "alice"));
+        let token = mint(&claims(&issuer, Some(Aud::One(CLIENT_ID)), "alice"));
 
         let result = validate(&validator, &issuer, &token, "alice")
             .await
@@ -413,9 +480,78 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
     }
 
     #[tokio::test]
+    async fn test_token_listing_several_audiences_including_ours_is_accepted() {
+        let (validator, issuer) = validator().await;
+        let aud = Some(Aud::Many(vec!["some-other-app", CLIENT_ID]));
+        let token = mint(&claims(&issuer, aud, "alice"));
+
+        let result = validate(&validator, &issuer, &token, "alice").await;
+
+        assert!(result.unwrap().authorized);
+    }
+
+    #[tokio::test]
+    async fn test_token_for_another_audience_is_rejected() {
+        let (validator, issuer) = validator().await;
+        let token = mint(&claims(&issuer, Some(Aud::One("some-other-app")), "alice"));
+
+        let err = validate(&validator, &issuer, &token, "alice")
+            .await
+            .unwrap_err();
+
+        assert!(
+            rejection_message(err).contains("InvalidAudience"),
+            "a token minted for another client must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_token_without_audience_is_rejected() {
+        let (validator, issuer) = validator().await;
+        let token = mint(&claims(&issuer, None, "alice"));
+
+        let err = validate(&validator, &issuer, &token, "alice")
+            .await
+            .unwrap_err();
+
+        assert!(rejection_message(err).contains("Missing required claim: aud"));
+    }
+
+    #[tokio::test]
+    async fn test_validator_without_configured_audience_rejects_every_token() {
+        let issuer = start_idp().await;
+        let validator = SimpleOidcValidator::new(issuer.clone()).await.unwrap();
+        let token = mint(&claims(&issuer, Some(Aud::One(CLIENT_ID)), "alice"));
+
+        let err = validate(&validator, &issuer, &token, "alice")
+            .await
+            .unwrap_err();
+
+        let message = rejection_message(err);
+        assert!(
+            message.contains("no expected audience configured"),
+            "{message}"
+        );
+        assert!(message.contains("with_audience"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_token_from_another_issuer_is_rejected() {
+        let (validator, issuer) = validator().await;
+        let other_issuer = "http://other-issuer.example/realms/test";
+        let token = mint(&claims(other_issuer, Some(Aud::One(CLIENT_ID)), "alice"));
+
+        let err = validate(&validator, &issuer, &token, "alice")
+            .await
+            .unwrap_err();
+
+        assert!(rejection_message(err).contains("InvalidIssuer"));
+    }
+
+    #[tokio::test]
     async fn test_token_for_another_user_is_not_authorized() {
         let (validator, issuer) = validator().await;
-        let token = mint(&claims(&issuer, "alice"));
+        let token = mint(&claims(&issuer, Some(Aud::One(CLIENT_ID)), "alice"));
 
         let result = validate(&validator, &issuer, &token, "bob").await.unwrap();
 
@@ -424,7 +560,8 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
     }
 
     /// A user of the identity provider must not log in as another database
-    /// user by choosing that name as their own `preferred_username`.
+    /// user by choosing that name as their own `preferred_username`. The token
+    /// is otherwise a perfectly valid one for this server's audience.
     #[tokio::test]
     async fn test_preferred_username_of_another_account_is_not_authorized() {
         let (validator, issuer) = validator().await;
@@ -432,7 +569,7 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
             preferred_username: Some("dbadmin"),
             email: Some("attacker@evil.example"),
             email_verified: Some(false),
-            ..claims(&issuer, "attacker-sub-9f3")
+            ..claims(&issuer, Some(Aud::One(CLIENT_ID)), "attacker-sub-9f3")
         });
 
         let result = validate(&validator, &issuer, &token, "dbadmin")
@@ -452,7 +589,7 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
             let token = mint(&TestClaims {
                 email: Some("victim@corp.com"),
                 email_verified: Some(email_verified),
-                ..claims(&issuer, "attacker-sub-9f3")
+                ..claims(&issuer, Some(Aud::One(CLIENT_ID)), "attacker-sub-9f3")
             });
 
             let result = validate(&validator, &issuer, &token, "victim@corp.com")
@@ -471,7 +608,7 @@ apStLUe0mXDuItQHQj1EDczMHikZPOI/MNLjqqOtrJPKlZnhSR6e
             preferred_username: Some("alice"),
             email: Some("alice@example.com"),
             email_verified: Some(true),
-            ..claims(&issuer, "alice-sub-123")
+            ..claims(&issuer, Some(Aud::One(CLIENT_ID)), "alice-sub-123")
         });
 
         // the issuer assigns an opaque subject; the display name differs from it

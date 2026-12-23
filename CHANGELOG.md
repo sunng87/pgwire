@@ -7,6 +7,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- `SimpleOidcValidator::with_audience`, which sets the audience (`aud` claim)
+  tokens must be issued for.
+
 ### Changed
 
 - Breaking: text format `f32`/`f64` infinities are now `Infinity` /
@@ -32,6 +37,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   any user of an identity provider with self-registration could log in as
   another database user by setting those claims. `preferred_username` and
   `email` are now returned in the validator result's `metadata` instead.
+- `SimpleOidcValidator` (feature `simple-oidc-validator`) now requires the
+  token's `aud` claim to match the audience set with
+  `SimpleOidcValidator::with_audience`, and rejects tokens without an `aud`
+  claim. It previously accepted any token signed by the configured issuer,
+  whatever OAuth client the token was minted for, so a token for the same user
+  issued to another client of the same identity provider could be used to log
+  in. Validators created without `with_audience` now reject every token.
 
 ## [0.44.0] - 2026-12-20
 
