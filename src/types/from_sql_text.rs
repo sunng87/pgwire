@@ -501,20 +501,24 @@ where
     }
 }
 
-// Helper function to extract array elements including NULL values for Option types
+// Helper function to extract array elements including NULL values for Option types.
+// Each element is returned with a flag telling whether it was quoted:
+// PostgreSQL quotes the string "NULL" and the empty string in array output,
+// while a real NULL element is emitted unquoted, so the distinction has to
+// survive extraction.
 fn extract_array_elements_with_nulls(
     input: &str,
-) -> Result<Vec<String>, Box<dyn Error + Sync + Send>> {
+) -> Result<Vec<(String, bool)>, Box<dyn Error + Sync + Send>> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut elements = Vec::new();
     let mut current = String::new();
+    let mut current_quoted = false;
     let mut in_quotes = false;
     let mut escape_next = false;
     let mut depth = 0; // For nested arrays
-    let mut seen_content = false;
 
     for ch in input.chars() {
         match ch {
@@ -523,10 +527,7 @@ fn extract_array_elements_with_nulls(
             }
             '"' if !escape_next => {
                 in_quotes = !in_quotes;
-                // helps to track we have seen some element but it is an empty string
-                if !in_quotes {
-                    seen_content = true
-                }
+                current_quoted = true;
                 // Don't include the quotes in the output
             }
             '{' if !in_quotes && !escape_next => {
@@ -539,8 +540,8 @@ fn extract_array_elements_with_nulls(
             }
             ',' if !in_quotes && depth == 0 && !escape_next => {
                 // End of current element - include NULL values for Option types
-                elements.push(std::mem::take(&mut current));
-                seen_content = false;
+                elements.push((std::mem::take(&mut current), current_quoted));
+                current_quoted = false;
             }
             _ => {
                 current.push(ch);
@@ -550,8 +551,8 @@ fn extract_array_elements_with_nulls(
     }
 
     // Process the last element
-    if seen_content || !current.is_empty() {
-        elements.push(current);
+    if current_quoted || !current.is_empty() {
+        elements.push((current, current_quoted));
     }
 
     Ok(elements)
@@ -585,13 +586,16 @@ where
         let elements = extract_array_elements_with_nulls(inner)?;
         let mut result = Vec::new();
 
-        for element_str in elements {
-            if element_str.trim().eq_ignore_ascii_case("NULL") || element_str.is_empty() {
+        for (element_str, quoted) in elements {
+            if !quoted
+                && (element_str.trim().eq_ignore_ascii_case("NULL") || element_str.is_empty())
+            {
                 result.push(None);
             } else {
-                let element: Option<T> =
-                    Option::from_sql_text(ty, element_str.as_bytes(), format_options)?;
-                result.push(element);
+                // Parse as T directly instead of Option<T>: a quoted empty
+                // string is a real value, not a NULL.
+                let element = T::from_sql_text(ty, element_str.as_bytes(), format_options)?;
+                result.push(Some(element));
             }
         }
 
@@ -928,6 +932,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, vec![Some(1), None, Some(3), None, Some(5)]);
+    }
+
+    #[test]
+    fn test_from_sql_text_for_vec_option_string_quoted_null_and_empty() {
+        // PostgreSQL quotes the string "NULL" (any case) and the empty
+        // string in array output so they can be told apart from a real
+        // NULL element, which is emitted unquoted.
+        let sql_text = r#"{"NULL",NULL,"","null",hello}"#.as_bytes();
+        let result = Vec::<Option<String>>::from_sql_text(
+            &Type::VARCHAR_ARRAY,
+            sql_text,
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            vec![
+                Some("NULL".to_string()),
+                None,
+                Some(String::new()),
+                Some("null".to_string()),
+                Some("hello".to_string()),
+            ]
+        );
     }
 
     #[cfg(feature = "pg-type-chrono")]
