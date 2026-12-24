@@ -4,7 +4,9 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "pg-type-chrono")]
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, Utc};
+use chrono::{
+    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, Utc,
+};
 use pg_interval::Interval;
 #[cfg(feature = "pg-type-serde-json")]
 use postgres_types::Json;
@@ -39,6 +41,31 @@ pub trait FromSqlText<'a>: fmt::Debug {
 
 fn to_str(f: &[u8]) -> Result<&str, Box<dyn Error + Sync + Send>> {
     std::str::from_utf8(f).map_err(Into::into)
+}
+
+// PostgreSQL renders years before 1 AD with a trailing " BC", e.g.
+// "0044-03-15 BC" or "0044-03-15 12:00:00+00 BC". Chrono uses
+// astronomical year numbering (1 BC is year 0, 44 BC is year -43), so
+// the suffix has to be stripped before parsing and the parsed year
+// converted afterwards; ignoring it would silently read a BC value
+// back as AD.
+#[cfg(feature = "pg-type-chrono")]
+fn strip_bc_suffix(value: &str) -> (&str, bool) {
+    match value.strip_suffix(" BC") {
+        Some(stripped) => (stripped, true),
+        None => (value, false),
+    }
+}
+
+#[cfg(feature = "pg-type-chrono")]
+fn adjust_bc_year<T: Datelike>(value: T, is_bc: bool) -> Result<T, Box<dyn Error + Sync + Send>> {
+    if is_bc {
+        value
+            .with_year(1 - value.year())
+            .ok_or_else(|| "BC date out of range".into())
+    } else {
+        Ok(value)
+    }
 }
 
 impl<'a> FromSqlText<'a> for bool {
@@ -238,7 +265,7 @@ impl<'a> FromSqlText<'a> for DateTime<FixedOffset> {
     where
         Self: Sized,
     {
-        let value_str = to_str(value)?;
+        let (value_str, is_bc) = strip_bc_suffix(to_str(value)?);
 
         // Handle ISO 8601 Z suffix (UTC) by replacing Z with +00:00
         let normalized_str = if value_str.ends_with('Z') {
@@ -269,7 +296,7 @@ impl<'a> FromSqlText<'a> for DateTime<FixedOffset> {
 
         for format in &timezone_formats {
             if let Ok(datetime) = DateTime::parse_from_str(&normalized_str, format) {
-                return Ok(datetime);
+                return adjust_bc_year(datetime, is_bc);
             }
         }
 
@@ -285,14 +312,20 @@ impl<'a> FromSqlText<'a> for DateTime<FixedOffset> {
 
         for format in &naive_formats {
             if let Ok(datetime) = NaiveDateTime::parse_from_str(&normalized_str, format) {
-                return Ok(DateTime::from_naive_utc_and_offset(datetime, Utc.fix()));
+                return adjust_bc_year(
+                    DateTime::from_naive_utc_and_offset(datetime, Utc.fix()),
+                    is_bc,
+                );
             }
         }
 
         // Handle DATE types
         if let Ok(date) = NaiveDate::parse_from_str(value_str, "%Y-%m-%d") {
             let datetime = date.and_hms_opt(0, 0, 0).unwrap();
-            return Ok(DateTime::from_naive_utc_and_offset(datetime, Utc.fix()));
+            return adjust_bc_year(
+                DateTime::from_naive_utc_and_offset(datetime, Utc.fix()),
+                is_bc,
+            );
         }
 
         Err(format!("Unable to parse datetime: {}", value_str).into())
@@ -309,7 +342,7 @@ impl<'a> FromSqlText<'a> for NaiveDate {
     where
         Self: Sized,
     {
-        let value_str = to_str(value)?;
+        let (value_str, is_bc) = strip_bc_suffix(to_str(value)?);
 
         // Handle ISO 8601 Z suffix (UTC) by replacing Z with +00:00
         let normalized_str = if value_str.ends_with('Z') {
@@ -320,7 +353,7 @@ impl<'a> FromSqlText<'a> for NaiveDate {
 
         // Try parsing date without timezone first (same format for both ISO 8601 and PostgreSQL)
         if let Ok(date) = NaiveDate::parse_from_str(&normalized_str, "%Y-%m-%d") {
-            return Ok(date);
+            return adjust_bc_year(date, is_bc);
         }
 
         // Handle pgjdbc format with timezone: "2024-06-20 +08"
@@ -328,7 +361,7 @@ impl<'a> FromSqlText<'a> for NaiveDate {
         if let Some((date_part, _tz_part)) = normalized_str.split_once(' ')
             && let Ok(date) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
         {
-            return Ok(date);
+            return adjust_bc_year(date, is_bc);
         }
 
         // Handle formats with time components that might include timezone
@@ -355,7 +388,7 @@ impl<'a> FromSqlText<'a> for NaiveDate {
 
         for format in &datetime_formats {
             if let Ok(datetime) = NaiveDateTime::parse_from_str(&normalized_str, format) {
-                return Ok(datetime.date());
+                return adjust_bc_year(datetime.date(), is_bc);
             }
         }
 
@@ -373,7 +406,9 @@ impl<'a> FromSqlText<'a> for NaiveTime {
     where
         Self: Sized,
     {
-        let time = NaiveTime::parse_from_str(to_str(value)?, "%H:%M:%S%.6f")?;
+        // PostgreSQL trims trailing zeros from the fractional part, so
+        // accept any number of fractional digits, not exactly six.
+        let time = NaiveTime::parse_from_str(to_str(value)?, "%H:%M:%S%.f")?;
         Ok(time)
     }
 }
@@ -388,7 +423,7 @@ impl<'a> FromSqlText<'a> for NaiveDateTime {
     where
         Self: Sized,
     {
-        let value_str = to_str(value)?;
+        let (value_str, is_bc) = strip_bc_suffix(to_str(value)?);
 
         // Handle ISO 8601 Z suffix (UTC) by replacing Z with +00:00
         let normalized_str = if value_str.ends_with('Z') {
@@ -409,7 +444,7 @@ impl<'a> FromSqlText<'a> for NaiveDateTime {
 
         for format in &naive_formats {
             if let Ok(parsed) = NaiveDateTime::parse_from_str(&normalized_str, format) {
-                return Ok(parsed);
+                return adjust_bc_year(parsed, is_bc);
             }
         }
 
@@ -433,7 +468,7 @@ impl<'a> FromSqlText<'a> for NaiveDateTime {
 
         for format in &timezone_formats {
             if let Ok(parsed) = DateTime::<FixedOffset>::parse_from_str(&normalized_str, format) {
-                return Ok(parsed.naive_local());
+                return adjust_bc_year(parsed.naive_local(), is_bc);
             }
         }
 
@@ -694,6 +729,62 @@ mod tests {
         assert_eq!(
             parsed.duration_since(UNIX_EPOCH).unwrap(),
             Duration::from_micros(1_703_514_645_123_456)
+        );
+    }
+
+
+    #[cfg(feature = "pg-type-chrono")]
+    #[test]
+    fn test_from_sql_text_for_naive_time_trimmed_fraction() {
+        // PostgreSQL trims trailing zeros in time output, so a stored
+        // 14:30:45.123000 comes back as "14:30:45.123", not with all
+        // six fractional digits.
+        for (input, micros) in [
+            (&b"14:30:45"[..], 0),
+            (b"14:30:45.1", 100_000),
+            (b"14:30:45.12", 120_000),
+            (b"14:30:45.123", 123_000),
+            (b"14:30:45.123456", 123_456),
+        ] {
+            let parsed =
+                NaiveTime::from_sql_text(&Type::TIME, input, &FormatOptions::default()).unwrap();
+            assert_eq!(
+                parsed,
+                NaiveTime::from_hms_micro_opt(14, 30, 45, micros).unwrap(),
+                "input: {}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[cfg(feature = "pg-type-chrono")]
+    #[test]
+    fn test_from_sql_text_for_bc_dates() {
+        // PostgreSQL renders years before 1 AD with a BC suffix, e.g.
+        // DATE '0044-03-15 BC'. Chrono uses astronomical year numbering,
+        // so 44 BC is year -43 and 1 BC is year 0. Dropping the suffix
+        // would silently read the value back as AD.
+        test_parse_naive_date!(
+            b"0044-03-15 BC",
+            NaiveDate::from_ymd_opt(-43, 3, 15).unwrap()
+        );
+        test_parse_naive_date!(
+            b"0001-01-01 BC",
+            NaiveDate::from_ymd_opt(0, 1, 1).unwrap()
+        );
+        test_parse_naive_datetime!(
+            b"0044-03-15 12:00:00 BC",
+            NaiveDate::from_ymd_opt(-43, 3, 15)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+        );
+        test_parse_datetime_fixed_offset!(
+            b"0044-03-15 12:00:00+00 BC",
+            FixedOffset::east_opt(0)
+                .unwrap()
+                .with_ymd_and_hms(-43, 3, 15, 12, 0, 0)
+                .unwrap()
         );
     }
 
