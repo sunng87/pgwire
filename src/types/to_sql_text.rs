@@ -420,19 +420,38 @@ impl ToSqlText for Uuid {
     }
 }
 
+// Serialized JSON contains braces, commas and quotes, so as an array
+// element it has to be quoted and escaped the way PostgreSQL emits it,
+// e.g. {"{\"a\":1}"}; unquoted it corrupts the array literal.
+#[cfg(feature = "pg-type-serde-json")]
+fn write_json_text<T: Serialize>(
+    value: &T,
+    ty: &Type,
+    out: &mut BytesMut,
+) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    if matches!(ty.kind(), Kind::Array(_)) {
+        let json = serde_json::to_string(value)?;
+        out.put_u8(b'"');
+        out.put_slice(QUOTE_ESCAPE.replace_all(&json, r#"\$1"#).as_bytes());
+        out.put_u8(b'"');
+    } else {
+        serde_json::ser::to_writer(out.writer(), value)?;
+    }
+    Ok(IsNull::No)
+}
+
 #[cfg(feature = "pg-type-serde-json")]
 impl<T: Serialize + fmt::Debug> ToSqlText for Json<T> {
     fn to_sql_text(
         &self,
-        _ty: &Type,
+        ty: &Type,
         out: &mut BytesMut,
         _format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>>
     where
         Self: Sized,
     {
-        serde_json::ser::to_writer(out.writer(), &self.0)?;
-        Ok(IsNull::No)
+        write_json_text(&self.0, ty, out)
     }
 }
 
@@ -440,15 +459,14 @@ impl<T: Serialize + fmt::Debug> ToSqlText for Json<T> {
 impl ToSqlText for Value {
     fn to_sql_text(
         &self,
-        _ty: &Type,
+        ty: &Type,
         out: &mut BytesMut,
         _format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>>
     where
         Self: Sized,
     {
-        serde_json::ser::to_writer(out.writer(), &self)?;
-        Ok(IsNull::No)
+        write_json_text(self, ty, out)
     }
 }
 
