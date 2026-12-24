@@ -4,9 +4,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "pg-type-chrono")]
-use chrono::{
-    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, Utc,
-};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, Utc};
 use pg_interval::Interval;
 #[cfg(feature = "pg-type-serde-json")]
 use postgres_types::Json;
@@ -732,7 +730,6 @@ mod tests {
         );
     }
 
-
     #[cfg(feature = "pg-type-chrono")]
     #[test]
     fn test_from_sql_text_for_naive_time_trimmed_fraction() {
@@ -768,10 +765,7 @@ mod tests {
             b"0044-03-15 BC",
             NaiveDate::from_ymd_opt(-43, 3, 15).unwrap()
         );
-        test_parse_naive_date!(
-            b"0001-01-01 BC",
-            NaiveDate::from_ymd_opt(0, 1, 1).unwrap()
-        );
+        test_parse_naive_date!(b"0001-01-01 BC", NaiveDate::from_ymd_opt(0, 1, 1).unwrap());
         test_parse_naive_datetime!(
             b"0044-03-15 12:00:00 BC",
             NaiveDate::from_ymd_opt(-43, 3, 15)
