@@ -583,6 +583,48 @@ fn extract_array_elements_with_nulls(
     Ok(elements)
 }
 
+// Strips a leading dimension prefix such as "[0:2]=" or "[0:1][0:1]=",
+// returning the remaining array literal and the declared length of the
+// outer dimension (None when there is no prefix).
+fn strip_dimension_prefix(
+    input: &str,
+) -> Result<(&str, Option<i64>), Box<dyn Error + Sync + Send>> {
+    if !input.starts_with('[') {
+        return Ok((input, None));
+    }
+
+    let mut rest = input;
+    let mut outer_len = None;
+    while let Some(after_bracket) = rest.strip_prefix('[') {
+        let (dimension, after) = after_bracket
+            .split_once(']')
+            .ok_or("Invalid array format: unterminated dimension prefix")?;
+        let (lower, upper) = dimension
+            .split_once(':')
+            .ok_or("Invalid array format: dimension must be [lower:upper]")?;
+        let lower: i64 = lower
+            .parse()
+            .map_err(|_| "Invalid array format: dimension bound is not an integer")?;
+        let upper: i64 = upper
+            .parse()
+            .map_err(|_| "Invalid array format: dimension bound is not an integer")?;
+        let len = upper
+            .checked_sub(lower)
+            .and_then(|diff| diff.checked_add(1))
+            .filter(|len| *len >= 0)
+            .ok_or("Invalid array format: dimension upper bound below lower bound")?;
+        if outer_len.is_none() {
+            outer_len = Some(len);
+        }
+        rest = after;
+    }
+
+    let rest = rest
+        .strip_prefix('=')
+        .ok_or("Invalid array format: dimension prefix must be followed by '='")?;
+    Ok((rest, outer_len))
+}
+
 impl<'a, T> FromSqlText<'a> for Vec<Option<T>>
 where
     for<'b> T: FromSqlText<'b>,
@@ -598,6 +640,12 @@ where
             return Ok(Vec::new());
         }
 
+        // PostgreSQL prepends dimension info when any lower bound is not 1,
+        // e.g. [0:2]={1,2,3} or [0:1][0:1]={{1,2},{3,4}}. A Vec does not
+        // carry the lower bound, but the declared length of the outer
+        // dimension still has to match the element count.
+        let (input_str, outer_len) = strip_dimension_prefix(input_str)?;
+
         if !input_str.starts_with('{') || !input_str.ends_with('}') {
             return Err("Invalid array format: must start with '{' and end with '}'".into());
         }
@@ -605,10 +653,18 @@ where
         let inner = &input_str[1..input_str.len() - 1];
 
         if inner.is_empty() {
+            if outer_len.is_some_and(|len| len != 0) {
+                return Err(
+                    "Invalid array format: dimension length does not match elements".into(),
+                );
+            }
             return Ok(Vec::new());
         }
 
         let elements = extract_array_elements_with_nulls(inner)?;
+        if outer_len.is_some_and(|len| len != elements.len() as i64) {
+            return Err("Invalid array format: dimension length does not match elements".into());
+        }
         let mut result = Vec::new();
 
         for (element_str, quoted) in elements {
@@ -989,6 +1045,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, vec![Some(1), None, Some(3), None, Some(5)]);
+    }
+
+    #[test]
+    fn test_from_sql_text_for_vec_option_with_dimension_prefix() {
+        // PostgreSQL prepends dimension info when a lower bound is not 1,
+        // e.g. '[0:2]={1,2,3}'::int[] is output as [0:2]={1,2,3}. The
+        // elements are the same; only the indexing differs, which a Vec
+        // does not carry.
+        for sql_text in ["[0:2]={1,2,3}", "[-2:0]={1,NULL,3}", "[5:7]={1,2,3}"] {
+            let result = Vec::<Option<i32>>::from_sql_text(
+                &Type::INT4_ARRAY,
+                sql_text.as_bytes(),
+                &FormatOptions::default(),
+            )
+            .unwrap();
+            let expected = if sql_text.contains("NULL") {
+                vec![Some(1), None, Some(3)]
+            } else {
+                vec![Some(1), Some(2), Some(3)]
+            };
+            assert_eq!(result, expected, "input: {sql_text}");
+        }
+
+        // A dimension whose length disagrees with the element count, or a
+        // malformed prefix, is rejected instead of silently misparsed.
+        for sql_text in ["[0:1]={1,2,3}", "[0:2]={1,2}", "[0:2]{1,2,3}", "[x:y]={1}"] {
+            assert!(
+                Vec::<Option<i32>>::from_sql_text(
+                    &Type::INT4_ARRAY,
+                    sql_text.as_bytes(),
+                    &FormatOptions::default(),
+                )
+                .is_err(),
+                "expected error for {sql_text}"
+            );
+        }
     }
 
     #[test]
