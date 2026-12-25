@@ -401,9 +401,12 @@ impl<'a> FromSqlText<'a> for NaiveTime {
     where
         Self: Sized,
     {
+        let value_str = to_str(value)?;
         // PostgreSQL trims trailing zeros from the fractional part, so
         // accept any number of fractional digits, not exactly six.
-        let time = NaiveTime::parse_from_str(to_str(value)?, "%H:%M:%S%.f")?;
+        let time = NaiveTime::parse_from_str(value_str, "%H:%M:%S%.f")
+            // Handle pgjdbc format with timezone: "14:30:45+08"
+            .or_else(|_| NaiveTime::parse_from_str(value_str, "%H:%M:%S%.f%#z"))?;
         Ok(time)
     }
 }
@@ -813,6 +816,21 @@ mod tests {
                 "input: {}",
                 String::from_utf8_lossy(input)
             );
+        }
+    }
+
+    #[cfg(feature = "pg-type-chrono")]
+    #[test]
+    fn test_from_sql_text_for_naive_time_with_offset() {
+        for (input, micros) in [
+            ("14:30:45+08", Some(0)),
+            ("14:30:45.123-04:30", Some(123_000)),
+            ("14:30:45+08x", None),
+        ] {
+            let parsed =
+                NaiveTime::from_sql_text(&Type::TIME, input.as_bytes(), &FormatOptions::default());
+            let expected = micros.and_then(|m| NaiveTime::from_hms_micro_opt(14, 30, 45, m));
+            assert_eq!(parsed.ok(), expected, "input: {input}");
         }
     }
 
