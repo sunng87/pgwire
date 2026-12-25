@@ -18,9 +18,7 @@ use serde_json::Value;
 #[cfg(feature = "pg-type-uuid")]
 use uuid::Uuid;
 
-use crate::types::format::{
-    FormatOptions, interval_style::IntervalStyle, string::parse_string_postgres,
-};
+use crate::types::format::{FormatOptions, interval_style::IntervalStyle};
 
 /// Trait for parsing PostgreSQL text format into Rust types.
 pub trait FromSqlText<'a>: fmt::Debug {
@@ -136,7 +134,10 @@ impl<'a> FromSqlText<'a> for String {
     where
         Self: Sized,
     {
-        to_str(input).map(parse_string_postgres)
+        // Text format carries the raw value, not a SQL string literal,
+        // so doubled single quotes are data, not an escape sequence.
+        // `ToSqlText` likewise writes strings unescaped.
+        to_str(input).map(str::to_owned)
     }
 }
 
@@ -809,6 +810,32 @@ mod tests {
         let result =
             String::from_sql_text(&Type::VARCHAR, sql_text, &FormatOptions::default()).unwrap();
         assert_eq!(result, "Hello, World!");
+    }
+
+    #[test]
+    fn test_from_sql_text_for_string_keeps_doubled_single_quotes() {
+        // Text format on the wire is the raw value, not a SQL string
+        // literal: a stored value containing two single quotes is sent
+        // as-is and must not collapse to one, matching `ToSqlText`,
+        // which writes the value unescaped.
+        for value in ["a''b", "''", "it's ''quoted''"] {
+            let result =
+                String::from_sql_text(&Type::VARCHAR, value.as_bytes(), &FormatOptions::default())
+                    .unwrap();
+            assert_eq!(result, value);
+        }
+
+        // Array elements go through the same decoder.
+        let result = Vec::<Option<String>>::from_sql_text(
+            &Type::VARCHAR_ARRAY,
+            br#"{"a''b",c}"#,
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            vec![Some("a''b".to_string()), Some("c".to_string())]
+        );
     }
 
     #[test]
