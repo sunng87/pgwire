@@ -190,31 +190,40 @@ impl ToSqlText for &[u8] {
         let bytea_output =
             ByteaOutput::try_from(format_options.bytea_output.as_str()).map_err(Box::new)?;
 
-        // for a bytea_array, the bytes are enclosed in quotes,
-        // and \x is escaped
-        if ty == &Type::BYTEA_ARRAY {
-            out.put_slice(b"\"\\");
-        }
-
+        let mut content = BytesMut::new();
         match bytea_output {
             ByteaOutput::Hex => {
-                out.put_slice(b"\\x");
-                out.put_slice(hex::encode(self).as_bytes());
+                content.put_slice(b"\\x");
+                content.put_slice(hex::encode(self).as_bytes());
             }
             ByteaOutput::Escape => {
                 self.iter().for_each(|b| match b {
                     0..=31 | 127..=255 => {
-                        out.put_slice(b"\\");
-                        out.put_slice(format!("{b:03o}").as_bytes());
+                        content.put_slice(b"\\");
+                        content.put_slice(format!("{b:03o}").as_bytes());
                     }
-                    92 => out.put_slice(b"\\\\"),
-                    32..=126 => out.put_u8(*b),
+                    92 => content.put_slice(b"\\\\"),
+                    32..=126 => content.put_u8(*b),
                 });
             }
         }
 
+        // As an array element the value is enclosed in quotes, and the
+        // array parser treats \" and \\ as escapes, so quotes and
+        // backslashes in the element text (the \x prefix, doubled
+        // backslashes and \ooo octal escapes in escape format, or a
+        // literal quote byte) have to be escaped again.
         if ty == &Type::BYTEA_ARRAY {
-            out.put_slice(b"\"");
+            out.put_u8(b'"');
+            for b in &content {
+                if matches!(b, b'"' | b'\\') {
+                    out.put_u8(b'\\');
+                }
+                out.put_u8(*b);
+            }
+            out.put_u8(b'"');
+        } else {
+            out.put_slice(&content);
         }
 
         Ok(IsNull::No)
@@ -647,5 +656,34 @@ mod test {
             "{\"\\\\x68656c6c6f\",\"\\\\x776f726c64\"}",
             String::from_utf8_lossy(buf.freeze().as_ref())
         );
+    }
+
+    #[test]
+    fn test_bytea_array_escape_format() {
+        use crate::types::FromSqlText;
+
+        // With bytea_output = escape, an element's text can contain a
+        // double quote, doubled backslashes and \ooo octal escapes.
+        // Inside a quoted array element, PostgreSQL treats \" and \\
+        // as escapes, so the element text itself has to be escaped
+        // again; otherwise the quote ends the element early and the
+        // backslashes are eaten by the array parser.
+        let data: Vec<&[u8]> = vec![b"a\"b\\c", &[169, 1]];
+        let format_options = FormatOptions {
+            bytea_output: "escape".to_string(),
+            ..FormatOptions::default()
+        };
+        let mut buf = BytesMut::new();
+        data.to_sql_text(&Type::BYTEA_ARRAY, &mut buf, &format_options)
+            .unwrap();
+        assert_eq!(
+            r#"{"a\"b\\\\c","\\251\\001"}"#,
+            String::from_utf8_lossy(&buf)
+        );
+
+        let decoded =
+            Vec::<Option<Vec<u8>>>::from_sql_text(&Type::BYTEA_ARRAY, &buf, &format_options)
+                .unwrap();
+        assert_eq!(decoded, vec![Some(b"a\"b\\c".to_vec()), Some(vec![169, 1])]);
     }
 }
