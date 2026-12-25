@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
+use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::{stream, StreamExt};
 use rust_decimal::Decimal;
 use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -18,6 +19,7 @@ use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::{
     AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler,
 };
+use pgwire::api::copy::CopyHandler;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
@@ -26,7 +28,8 @@ use pgwire::api::results::{
 };
 use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
 use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
-use pgwire::error::PgWireResult;
+use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::messages::copy::{CopyData, CopyDone};
 use pgwire::tokio::{ensure_proxy_protocol, process_socket, ProxyProtocolConfig};
 
 const ITERATIONS: usize = 4096;
@@ -156,6 +159,16 @@ impl SimpleQueryHandler for DummyDatabase {
                 schema,
                 Box::pin(data_row_stream),
             ))])
+        } else if query == "COPY BOTH" {
+            // Send first, echo while the client is writing, then send one last
+            // frame after the client closes its half of the exchange.
+            let (tx, rx) = unbounded::<CopyData>();
+            client.session_extensions().insert(tx);
+            let output = stream::iter([CopyData::new(b"ready".as_slice().into())])
+                .chain(rx)
+                .chain(stream::iter([CopyData::new(b"bye".as_slice().into())]))
+                .map(Ok);
+            Ok(vec![Response::CopyBoth(CopyResponse::new(1, 1, output))])
         } else if query.starts_with("COPY") {
             let schema = Arc::new(self.schema(&Format::UnifiedText));
             let data = vec![
@@ -189,11 +202,38 @@ impl SimpleQueryHandler for DummyDatabase {
             Ok(vec![Response::CopyOut(CopyResponse::new(
                 1,
                 schema.len(),
-                Box::pin(copy_stream),
+                copy_stream,
             ))])
         } else {
             Ok(vec![Response::Execution(Tag::new("OK").with_rows(1))])
         }
+    }
+}
+
+#[async_trait]
+impl CopyHandler for DummyDatabase {
+    async fn on_copy_data<C>(&self, client: &mut C, data: CopyData) -> PgWireResult<()>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        client
+            .session_extensions()
+            .get::<UnboundedSender<CopyData>>()
+            .ok_or(PgWireError::NotReadyForQuery)?
+            .unbounded_send(data)
+            .map_err(|e| PgWireError::ApiError(Box::new(e)))
+    }
+
+    async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        client
+            .session_extensions()
+            .get::<UnboundedSender<CopyData>>()
+            .ok_or(PgWireError::NotReadyForQuery)?
+            .close_channel();
+        Ok(())
     }
 }
 
@@ -360,6 +400,10 @@ impl PgWireServerHandlers for DummyDatabaseFactory {
     }
 
     fn extended_query_handler(&self) -> Arc<impl ExtendedQueryHandler> {
+        self.0.clone()
+    }
+
+    fn copy_handler(&self) -> Arc<impl CopyHandler> {
         self.0.clone()
     }
 

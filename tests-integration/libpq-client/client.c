@@ -1,7 +1,54 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <libpq-fe.h>
+
+static void check_copy_both(PGconn *conn, int ok, const char *expected) {
+    if (!ok) {
+        fprintf(stderr, "COPY BOTH: expected %s; libpq: %s\n", expected, PQerrorMessage(conn));
+        PQfinish(conn);
+        exit(1);
+    }
+}
+
+static void expect_frame(PGconn *conn, const char *expected, int len) {
+    char *data = NULL;
+    int n = PQgetCopyData(conn, &data, 0);
+    check_copy_both(conn, n == len && memcmp(data, expected, len) == 0,
+                    "exact CopyData payload and length");
+    PQfreemem(data);
+}
+
+static void test_copy_both(PGconn *conn) {
+    // Bound blocking libpq calls so a duplex deadlock fails the test.
+    alarm(10);
+    PGresult *res = PQexec(conn, "COPY BOTH");
+    check_copy_both(conn, PQresultStatus(res) == PGRES_COPY_BOTH, "PGRES_COPY_BOTH");
+    check_copy_both(conn, PQnfields(res) == 1 && PQfformat(res, 0) == 1, "one binary column");
+    PQclear(res);
+
+    // Neither side should have to finish sending before the other can read.
+    expect_frame(conn, "ready", 5);
+    const char payload[] = {'p', '\0', 'g', (char)0xff};
+    check_copy_both(conn, PQputCopyData(conn, payload, sizeof(payload)) == 1, "PQputCopyData");
+    check_copy_both(conn, PQflush(conn) == 0, "flushed CopyData");
+    expect_frame(conn, payload, sizeof(payload));
+
+    check_copy_both(conn, PQputCopyEnd(conn, NULL) == 1, "PQputCopyEnd");
+    expect_frame(conn, "bye", 3);
+    char *data = NULL;
+    check_copy_both(conn, PQgetCopyData(conn, &data, 0) == -1, "CopyDone without a binary trailer");
+    res = PQgetResult(conn);
+    check_copy_both(conn, res && PQresultStatus(res) == PGRES_COMMAND_OK, "PGRES_COMMAND_OK");
+    check_copy_both(conn, strcmp(PQcmdStatus(res), "COPY 3") == 0, "COPY 3");
+    PQclear(res);
+    check_copy_both(conn, PQgetResult(conn) == NULL && PQtransactionStatus(conn) == PQTRANS_IDLE,
+                    "no more results and an idle connection");
+    alarm(0);
+    printf("COPY BOTH passed\n");
+}
 
 int main(int argc, char **argv) {
     const char *conninfo = "host=127.0.0.1 port=5432 dbname=testdb user=postgres password=pencil";
@@ -83,26 +130,24 @@ int main(int argc, char **argv) {
                 PQfinish(conn);
                 exit(1);
             }
-        } else {
-            int16_t marker = ntohs(*(int16_t*)copyData);
-            if (marker == -1) {
-                int16_t trailer = ntohs(*(int16_t*)copyData);
-                if (trailer != -1) {
-                    fprintf(stderr, "Expected trailer (-1), got %d\n", trailer);
-                    PQfreemem(copyData);
-                    PQfinish(conn);
-                    exit(1);
-                }
-            }
+        } else if (rowCount == 4 && (copyLen != 2 || memcmp(copyData, "\xff\xff", 2) != 0)) {
+            fprintf(stderr, "Expected binary COPY trailer after three rows\n");
+            PQfreemem(copyData);
+            PQfinish(conn);
+            exit(1);
         }
         PQfreemem(copyData);
     }
 
     if (copyLen == -1) {
         res = PQgetResult(conn);
-        if (res != NULL) {
+        if (!res || PQresultStatus(res) != PGRES_COMMAND_OK || strcmp(PQcmdStatus(res), "COPY 3") != 0) {
+            fprintf(stderr, "Expected COPY 3 excluding the binary trailer\n");
             PQclear(res);
+            PQfinish(conn);
+            exit(1);
         }
+        PQclear(res);
     } else if (copyLen == -2) {
         fprintf(stderr, "COPY read failed: %s", PQerrorMessage(conn));
         PQfinish(conn);
@@ -115,6 +160,9 @@ int main(int argc, char **argv) {
         exit(1);
     }
 
+    test_copy_both(conn);
+
+    // Reuse the same connection after COPY BOTH.
     res = PQexec(conn, "INSERT INTO testtable VALUES (1);");
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         fprintf(stderr, "INSERT failed: %s", PQerrorMessage(conn));

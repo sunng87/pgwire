@@ -1,5 +1,8 @@
-//! Regression tests for the copy-in sub-protocol state machine:
+//! Wire-level regression tests for COPY IN, COPY OUT, and COPY BOTH:
 //!
+//! * COPY BOTH exchanges data in both directions and allows either side to
+//!   finish first without closing the other direction,
+//! * binary COPY OUT adds a trailer automatically, but COPY BOTH does not,
 //! * an extended-protocol COPY FROM STDIN is terminated by the client's
 //!   Sync after CopyDone; the connection must return to normal operation
 //!   (previously the Sync was swallowed in `CopyInProgress` state and the
@@ -15,7 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::{Sink, SinkExt, stream};
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::{Sink, SinkExt, StreamExt, stream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -28,7 +32,7 @@ use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{CopyResponse, FieldInfo, Response, Tag};
 use pgwire::api::stmt::QueryParser;
-use pgwire::api::{ClientInfo, PgWireServerHandlers};
+use pgwire::api::{ClientInfo, PgWireConnectionState, PgWireServerHandlers};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::copy::{CopyData, CopyDone};
@@ -37,13 +41,35 @@ use pgwire::tokio::process_socket;
 
 type SharedChunks = Arc<Mutex<Vec<Vec<u8>>>>;
 
-/// Server-side processor implementing the minimal handler set: any query
-/// starting with `COPY` starts a copy-in, everything else is a no-op.
+/// Test processor for COPY IN, binary COPY OUT, and a COPY BOTH echo stream.
 struct CopyInProcessor {
     received: SharedChunks,
 }
 
-fn copy_in_response() -> Response {
+type EchoSender = UnboundedSender<PgWireResult<CopyData>>;
+
+fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
+    if query == "COPY OUT BINARY" {
+        return Response::CopyOut(CopyResponse::new(1, 1, stream::empty()));
+    }
+    if query == "COPY BOTH ERROR" {
+        let output = stream::iter([
+            Ok(CopyData::new(b"first".as_slice().into())),
+            Ok(CopyData::new(b"second".as_slice().into())),
+            Err(PgWireError::QueryCanceled),
+        ]);
+        return Response::CopyBoth(CopyResponse::new(0, 1, output));
+    }
+    if matches!(query, "COPY BOTH" | "COPY BOTH BINARY" | "COPY BOTH IDLE") {
+        let (tx, rx) = unbounded();
+        client.session_extensions().insert(tx);
+        if query == "COPY BOTH IDLE" {
+            // Stay subscribed after the handler sends its final reply.
+            return Response::CopyBoth(CopyResponse::new(0, 1, rx.chain(stream::pending())));
+        }
+        let format = i8::from(query.ends_with("BINARY"));
+        return Response::CopyBoth(CopyResponse::new(format, 1, rx));
+    }
     Response::CopyIn(CopyResponse::new(
         0, // text format
         2,
@@ -53,14 +79,14 @@ fn copy_in_response() -> Response {
 
 #[async_trait]
 impl SimpleQueryHandler for CopyInProcessor {
-    async fn do_query<C>(&self, _client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
+    async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         if query.starts_with("COPY") {
-            Ok(vec![copy_in_response()])
+            Ok(vec![copy_response(client, query)])
         } else if query.starts_with("BEGIN") {
             Ok(vec![Response::TransactionStart(Tag::new("BEGIN"))])
         } else {
@@ -111,7 +137,7 @@ impl ExtendedQueryHandler for CopyInProcessor {
 
     async fn do_query<C>(
         &self,
-        _client: &mut C,
+        client: &mut C,
         portal: &Portal<Self::Statement>,
         _max_rows: usize,
     ) -> PgWireResult<Response>
@@ -121,7 +147,7 @@ impl ExtendedQueryHandler for CopyInProcessor {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         if portal.statement.statement.starts_with("COPY") {
-            Ok(copy_in_response())
+            Ok(copy_response(client, &portal.statement.statement))
         } else {
             Ok(Response::Execution(Tag::new("OK")))
         }
@@ -153,13 +179,21 @@ impl StartupHandler for CopyInProcessor {
 
 #[async_trait]
 impl CopyHandler for CopyInProcessor {
-    async fn on_copy_data<C>(&self, _client: &mut C, copy_data: CopyData) -> PgWireResult<()>
+    async fn on_copy_data<C>(&self, client: &mut C, copy_data: CopyData) -> PgWireResult<()>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         self.received.lock().unwrap().push(copy_data.data.to_vec());
+        if matches!(client.state(), PgWireConnectionState::CopyBothInProgress(_)) {
+            let tx = client.session_extensions().get::<EchoSender>().unwrap();
+            if copy_data.data.as_ref() == b"close output" {
+                tx.close_channel();
+            } else if !tx.is_closed() {
+                tx.unbounded_send(Ok(copy_data)).unwrap();
+            }
+        }
         Ok(())
     }
 
@@ -169,6 +203,15 @@ impl CopyHandler for CopyInProcessor {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        if matches!(client.state(), PgWireConnectionState::CopyBothInProgress(_)) {
+            let tx = client.session_extensions().get::<EchoSender>().unwrap();
+            if !tx.is_closed() {
+                tx.unbounded_send(Ok(CopyData::new(b"bye".as_slice().into())))
+                    .unwrap();
+                tx.close_channel();
+            }
+            return Ok(());
+        }
         let rows = self.received.lock().unwrap().len();
         client
             .send(BackendMessage::CommandComplete(
@@ -221,8 +264,7 @@ async fn spawn_server() -> (u16, SharedChunks) {
     (port, received)
 }
 
-/// Raw frontend speaking enough of the wire protocol to drive both query
-/// protocols and the copy-in sub-protocol.
+/// Raw frontend supporting simple and extended queries and all three COPY modes.
 struct RawClient {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
@@ -443,6 +485,133 @@ async fn query_during_unfinished_copy_is_rejected() {
     client.expect_ready_for_query().await;
     client.query("SELECT 1").await;
     client.expect_ready_for_query().await;
+}
+
+#[tokio::test]
+async fn copy_both_exchanges_data_and_half_closes() {
+    for extended in [false, true] {
+        let (port, received) = spawn_server().await;
+        let mut client = RawClient::connect(port).await;
+        client.expect_ready_for_query().await;
+        if extended {
+            client.parse("COPY BOTH").await;
+            client.bind().await;
+            client.execute().await;
+        } else {
+            client.query("COPY BOTH").await;
+        }
+        assert_eq!(client.expect("WE").await.0, b'W');
+        // The output stream is pending until on_copy_data receives this frame.
+        client.copy_data(b"ping").await;
+        assert_eq!(client.next_message().await, (b'd', b"ping".to_vec()));
+        if extended {
+            // Client finishes first. Don't swallow the Sync following CopyDone.
+            client.copy_done().await;
+            client.sync().await;
+            assert_eq!(client.next_message().await, (b'd', b"bye".to_vec()));
+            assert_eq!(client.next_message().await.0, b'c');
+            assert_eq!(client.next_message().await, (b'C', b"COPY 2\0".to_vec()));
+        } else {
+            // Server finishes first; the client can still send feedback.
+            client.copy_data(b"close output").await;
+            assert_eq!(client.next_message().await.0, b'c');
+            client.copy_data(b"final feedback").await;
+            client.copy_done().await;
+            assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
+            assert_eq!(received.lock().unwrap().last().unwrap(), b"final feedback");
+        }
+        assert_eq!(client.next_message().await.0, b'Z');
+        client.query("SELECT 1").await;
+        client.expect_ready_for_query().await;
+    }
+}
+
+#[tokio::test]
+async fn copy_both_detects_disconnect_after_copy_done_with_idle_output() {
+    let (port, _) = spawn_server().await;
+    for extended in [false, true] {
+        let mut client = RawClient::connect(port).await;
+        client.expect_ready_for_query().await;
+        if extended {
+            client.parse("COPY BOTH IDLE").await;
+            client.bind().await;
+            client.execute().await;
+        } else {
+            client.query("COPY BOTH IDLE").await;
+        }
+        assert_eq!(client.expect("WE").await.0, b'W');
+        if extended {
+            // Pipeline Sync in the same write as CopyDone.
+            client.write_raw(b"c\0\0\0\x04S\0\0\0\x04").await;
+        } else {
+            client.copy_done().await;
+        }
+        assert_eq!(client.next_message().await, (b'd', b"bye".to_vec()));
+        client.writer.shutdown().await.unwrap();
+        let n = timeout(Duration::from_secs(2), client.reader.read(&mut [0]))
+            .await
+            .expect("server retained the connection waiting for COPY BOTH output")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+}
+
+#[tokio::test]
+async fn binary_trailer_is_only_added_to_copy_out() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    client.query("COPY BOTH BINARY").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    client.copy_data(&[0xff, 0xff]).await;
+    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+    client.copy_done().await;
+    assert_eq!(client.next_message().await, (b'd', b"bye".to_vec()));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 2\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+
+    client.query("COPY OUT BINARY").await;
+    assert_eq!(client.next_message().await.0, b'H');
+    // Even an empty binary COPY OUT stream gets a trailer, not counted as a row.
+    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+}
+
+#[tokio::test]
+async fn copy_both_delivers_ready_frames_before_stream_error() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    client.query("COPY BOTH ERROR").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    assert_eq!(client.next_message().await, (b'd', b"first".to_vec()));
+    assert_eq!(client.next_message().await, (b'd', b"second".to_vec()));
+    assert_eq!(client.next_message().await.0, b'E');
+    assert_eq!(client.next_message().await.0, b'Z');
+    client.query("SELECT 1").await;
+    client.expect_ready_for_query().await;
+}
+
+#[tokio::test]
+async fn copy_fail_aborts_pending_copy_both_output() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    client.query("COPY BOTH").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    client.send(b'f', b"stop\0").await;
+    assert_eq!(client.next_message().await.0, b'E');
+    assert_eq!(client.next_message().await.0, b'Z');
+
+    // The same handler must still be able to finish a normal COPY IN.
+    client.query("COPY FROM STDIN").await;
+    assert_eq!(client.next_message().await.0, b'G');
+    client.copy_done().await;
+    assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
 }
 
 #[tokio::test]

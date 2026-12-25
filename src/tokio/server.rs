@@ -19,7 +19,7 @@ use tokio_util::codec::{Decoder, Encoder, Framed, FramedParts};
 
 use crate::api::auth::StartupHandler;
 use crate::api::cancel::CancelHandler;
-use crate::api::copy::CopyHandler;
+use crate::api::copy::{CopyEvent, CopyHandler};
 use crate::api::query::{ExtendedQueryHandler, SimpleQueryHandler, send_ready_for_query};
 use crate::api::{
     ClientInfo, ClientPortalStore, DefaultClient, ErrorHandler, PgWireConnectionState,
@@ -45,8 +45,21 @@ const STARTUP_TIMEOUT_MILLIS: u64 = 60_000;
 #[derive(Debug, new)]
 pub struct PgWireMessageServerCodec<S> {
     pub client_info: DefaultClient<S>,
-    #[new(default)]
-    decode_context: DecodeContext,
+}
+
+impl<S> PgWireMessageServerCodec<S> {
+    // Snapshot the decoder flags so reading doesn't borrow the COPY BOTH stream.
+    fn decode_context(&self) -> DecodeContext {
+        let state = self.client_info.state();
+        let awaiting_ssl = matches!(state, PgWireConnectionState::AwaitingSslRequest);
+        DecodeContext {
+            protocol_version: self.client_info.protocol_version,
+            awaiting_frontend_ssl: awaiting_ssl,
+            awaiting_frontend_startup: awaiting_ssl
+                || matches!(state, PgWireConnectionState::AwaitingStartup),
+            ..DecodeContext::default()
+        }
+    }
 }
 
 impl<S> Decoder for PgWireMessageServerCodec<S> {
@@ -54,26 +67,7 @@ impl<S> Decoder for PgWireMessageServerCodec<S> {
     type Error = PgWireError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        self.decode_context.protocol_version = self.client_info.protocol_version;
-
-        match self.client_info.state() {
-            PgWireConnectionState::AwaitingSslRequest => {
-                self.decode_context.awaiting_frontend_ssl = true;
-                self.decode_context.awaiting_frontend_startup = true;
-            }
-
-            PgWireConnectionState::AwaitingStartup => {
-                self.decode_context.awaiting_frontend_ssl = false;
-                self.decode_context.awaiting_frontend_startup = true;
-            }
-
-            _ => {
-                self.decode_context.awaiting_frontend_startup = false;
-                self.decode_context.awaiting_frontend_ssl = false;
-            }
-        }
-
-        PgWireFrontendMessage::decode(src, &self.decode_context)
+        PgWireFrontendMessage::decode(src, &self.decode_context())
     }
 }
 
@@ -121,8 +115,8 @@ impl<T, S> ClientInfo for Framed<T, PgWireMessageServerCodec<S>> {
         self.codec_mut().client_info.set_protocol_version(version);
     }
 
-    fn state(&self) -> PgWireConnectionState {
-        self.codec().client_info.state
+    fn state(&self) -> &PgWireConnectionState {
+        self.codec().client_info.state()
     }
 
     fn set_state(&mut self, new_state: PgWireConnectionState) {
@@ -231,7 +225,7 @@ where
             }
         }
         PgWireConnectionState::CopyInProgress(is_extended_query) => {
-            // query or query in progress
+            let is_extended_query = *is_extended_query;
             match message {
                 PgWireFrontendMessage::CopyData(copy_data) => {
                     copy_handler.on_copy_data(socket, copy_data).await?;
@@ -608,13 +602,27 @@ fn split_transport<S>(
     (reader, parts.read_buf, Framed::from_parts(write_parts))
 }
 
-async fn next_frontend_message<S>(
+async fn next_frontend_message(
     reader: &mut (impl AsyncRead + Unpin),
-    codec: &mut PgWireMessageServerCodec<S>,
+    context: DecodeContext,
     buffer: &mut BytesMut,
+    defer_input: bool,
 ) -> Option<PgWireFrontendMessage> {
+    if defer_input {
+        // After frontend CopyDone the output stream may be idle indefinitely.
+        // Keep watching for EOF even behind a pipelined Sync, but leave all
+        // bytes for the next query cycle and bound read-ahead for slow streams.
+        const READ_AHEAD: usize = 64 * 1024;
+        let mut reader = reader.take(READ_AHEAD.saturating_sub(buffer.len()) as u64);
+        while reader.limit() > 0 {
+            if reader.read_buf(buffer).await.ok()? == 0 {
+                return None;
+            }
+        }
+        return std::future::pending().await;
+    }
     loop {
-        if let Some(message) = codec.decode(buffer).ok()? {
+        if let Some(message) = PgWireFrontendMessage::decode(buffer, &context).ok()? {
             return Some(message);
         }
         if reader.read_buf(buffer).await.ok()? == 0 {
@@ -671,6 +679,10 @@ where
     H: PgWireServerHandlers,
     EQ: ExtendedQueryHandler,
 {
+    use PgWireConnectionState::{
+        AuthenticationInProgress, AwaitingStartup, CopyBothInProgress, CopyInProgress,
+    };
+
     let startup_handler = handlers.startup_handler();
     let simple_query_handler = handlers.simple_query_handler();
     let copy_handler = handlers.copy_handler();
@@ -681,19 +693,22 @@ where
         let cancel_on_disconnect = socket.codec().client_info.cancel_on_disconnect.clone();
 
         loop {
-            let starting_up = matches!(
-                socket.state(),
-                PgWireConnectionState::AwaitingStartup
-                    | PgWireConnectionState::AuthenticationInProgress
+            let codec = socket.codec_mut();
+            let defer_input =
+                matches!(codec.client_info.state(), CopyBothInProgress(copy) if !copy.reading);
+            let next_msg = next_frontend_message(
+                &mut reader,
+                codec.decode_context(),
+                &mut read_buffer,
+                defer_input,
             );
-            let next_msg = next_frontend_message(&mut reader, socket.codec_mut(), &mut read_buffer);
-            let msg = if starting_up {
-                select! {
+            let msg = match &mut codec.client_info.state {
+                AwaitingStartup | AuthenticationInProgress => select! {
                     _ = &mut startup_timeout => None,
-                    msg = next_msg => msg,
-                }
-            } else {
-                next_msg.await
+                    msg = next_msg => msg.map(CopyEvent::In),
+                },
+                CopyBothInProgress(copy) => copy.next_event(next_msg).await,
+                _ => next_msg.await.map(CopyEvent::In),
             };
 
             let Some(msg) = msg else {
@@ -703,27 +718,34 @@ where
             // must close the connection. Some clients (asyncpg) send Terminate
             // and then block waiting for the server to drop the socket, so
             // ignoring it deadlocks the client's close(); break to drop `socket`.
-            if matches!(msg, PgWireFrontendMessage::Terminate(_)) {
+            if matches!(msg, CopyEvent::In(PgWireFrontendMessage::Terminate(_))) {
                 break;
             }
             let is_extended_query = match socket.state() {
-                PgWireConnectionState::CopyInProgress(is_extended_query) => is_extended_query,
-                _ => msg.is_extended_query(),
+                CopyInProgress(extended) => *extended,
+                CopyBothInProgress(copy) => copy.extended,
+                _ => matches!(&msg, CopyEvent::In(msg) if msg.is_extended_query()),
             };
-            let is_cancel_request = matches!(msg, PgWireFrontendMessage::CancelRequest(_));
+            let is_cancel_request =
+                matches!(msg, CopyEvent::In(PgWireFrontendMessage::CancelRequest(_)));
             let (pid, secret_key) = socket.pid_and_secret_key();
             let dispatch = async {
-                let Err(mut e) = process_message(
-                    msg,
-                    &mut socket,
-                    startup_handler.clone(),
-                    simple_query_handler.clone(),
-                    extended_query_handler.clone(),
-                    copy_handler.clone(),
-                    cancel_handler.clone(),
-                )
-                .await
-                else {
+                let result = match msg {
+                    CopyEvent::In(msg) if !matches!(socket.state(), CopyBothInProgress(_)) => {
+                        process_message(
+                            msg,
+                            &mut socket,
+                            startup_handler.clone(),
+                            simple_query_handler.clone(),
+                            extended_query_handler.clone(),
+                            copy_handler.clone(),
+                            cancel_handler.clone(),
+                        )
+                        .await
+                    }
+                    msg => msg.dispatch(&mut socket, copy_handler.as_ref()).await,
+                };
+                let Err(mut e) = result else {
                     return Ok(false);
                 };
                 error_handler.on_error(&socket, &mut e);
