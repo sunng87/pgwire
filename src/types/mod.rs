@@ -422,6 +422,28 @@ mod roundtrip_tests {
         // Test simple JSON value
         let simple_json = json!("hello world");
         test_roundtrip!(Value, simple_json, &Type::JSONB);
+
+        // JSON elements of an array column contain braces, commas and
+        // quotes, so they must be quoted and escaped like PostgreSQL
+        // itself emits them, e.g. {"{\"a\":1}",NULL}.
+        let json_array: Vec<Option<Value>> = vec![
+            Some(json!({"a": 1})),
+            None,
+            Some(json!(["x,y", "z"])),
+            Some(json!("hello")),
+            // JSON null is a value, distinct from a SQL NULL element.
+            Some(json!(null)),
+        ];
+        test_roundtrip!(Vec<Option<Value>>, json_array.clone(), &Type::JSONB_ARRAY);
+
+        let mut buf = BytesMut::new();
+        json_array
+            .to_sql_text(&Type::JSONB_ARRAY, &mut buf, &FormatOptions::default())
+            .unwrap();
+        assert_eq!(
+            r#"{"{\"a\":1}",NULL,"[\"x,y\",\"z\"]","\"hello\"","null"}"#,
+            String::from_utf8_lossy(&buf)
+        );
     }
 
     #[test]
