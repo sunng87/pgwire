@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::str::FromStr;
 
 use crate::error::PgWireError;
 use smol_str::SmolStr;
@@ -10,10 +11,10 @@ use smol_str::SmolStr;
 #[derive(Debug)]
 pub struct ExtraFloatDigits(pub i8);
 
-impl TryFrom<&str> for ExtraFloatDigits {
-    type Error = PgWireError;
+impl FromStr for ExtraFloatDigits {
+    type Err = PgWireError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let value = value
             .parse::<i8>()
             .map_err(|_| PgWireError::InvalidOptionValue(value.to_string()))?;
@@ -23,6 +24,15 @@ impl TryFrom<&str> for ExtraFloatDigits {
         } else {
             Ok(Self(value))
         }
+    }
+}
+
+/// Alias of [`FromStr`], kept for backward compatibility.
+impl TryFrom<&str> for ExtraFloatDigits {
+    type Error = PgWireError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        <Self as FromStr>::from_str(value)
     }
 }
 
@@ -365,6 +375,20 @@ fn layout(negative: bool, digits: &[u8], exp: i32, limit: i32) -> SmolStr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_extra_float_digits_from_str() {
+        assert_eq!("-15".parse::<ExtraFloatDigits>().unwrap().0, -15);
+        assert_eq!("0".parse::<ExtraFloatDigits>().unwrap().0, 0);
+        assert_eq!("3".parse::<ExtraFloatDigits>().unwrap().0, 3);
+
+        for invalid in ["-16", "4", "128", "abc", "", " 1"] {
+            assert!(
+                invalid.parse::<ExtraFloatDigits>().is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
 
     #[test]
     fn test_format() {
