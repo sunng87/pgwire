@@ -11,6 +11,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `SimpleOidcValidator::with_audience`, which sets the audience (`aud` claim)
   tokens must be issued for.
+- `FromStr` for the format option types `ByteaOutput`, `DateStyleOrder`,
+  `DateStyleDisplayStyle`, `IntervalStyle` and `ExtraFloatDigits`, so values
+  can be parsed with `"hex".parse::<ByteaOutput>()`. The existing
+  `TryFrom<&str>` impls are kept and delegate to it.
 
 ### Changed
 

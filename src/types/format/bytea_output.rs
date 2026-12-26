@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use crate::error::PgWireError;
 
 /// Hex output mode constant for bytea.
@@ -13,15 +15,24 @@ pub enum ByteaOutput {
     Escape,
 }
 
-impl TryFrom<&str> for ByteaOutput {
-    type Error = PgWireError;
+impl FromStr for ByteaOutput {
+    type Err = PgWireError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_lowercase().as_ref() {
             BYTEA_OUTPUT_HEX => Ok(Self::Hex),
             BYTEA_OUTPUT_ESCAPE => Ok(Self::Escape),
             _ => Err(PgWireError::InvalidOptionValue(value.to_string())),
         }
+    }
+}
+
+/// Alias of [`FromStr`], kept for backward compatibility.
+impl TryFrom<&str> for ByteaOutput {
+    type Error = PgWireError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        <Self as FromStr>::from_str(value)
     }
 }
 
@@ -32,6 +43,24 @@ mod tests {
 
     use crate::types::ToSqlText;
     use crate::types::format::FormatOptions;
+    use crate::types::format::bytea_output::ByteaOutput;
+
+    #[test]
+    fn test_bytea_output_from_str() {
+        assert!(matches!(
+            " HEX ".parse::<ByteaOutput>().unwrap(),
+            ByteaOutput::Hex
+        ));
+        assert!(matches!(
+            "escape".parse::<ByteaOutput>().unwrap(),
+            ByteaOutput::Escape
+        ));
+        assert!("invalid".parse::<ByteaOutput>().is_err());
+        assert!(matches!(
+            ByteaOutput::try_from("escape"),
+            Ok(ByteaOutput::Escape)
+        ));
+    }
 
     #[test]
     fn test_bytea_output_format() {

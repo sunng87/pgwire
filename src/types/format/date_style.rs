@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use crate::error::PgWireError;
 use smol_str::{SmolStr, format_smolstr};
 
@@ -26,16 +28,25 @@ pub enum DateStyleOrder {
     YMD,
 }
 
-impl TryFrom<&str> for DateStyleOrder {
-    type Error = PgWireError;
+impl FromStr for DateStyleOrder {
+    type Err = PgWireError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_lowercase().as_ref() {
             DATE_STYLE_ORDER_DMY => Ok(Self::DMY),
             DATE_STYLE_ORDER_MDY => Ok(Self::MDY),
             DATE_STYLE_ORDER_YMD => Ok(Self::YMD),
             _ => Err(PgWireError::InvalidOptionValue(value.to_string())),
         }
+    }
+}
+
+/// Alias of [`FromStr`], kept for backward compatibility.
+impl TryFrom<&str> for DateStyleOrder {
+    type Error = PgWireError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        <Self as FromStr>::from_str(value)
     }
 }
 
@@ -49,10 +60,10 @@ pub enum DateStyleDisplayStyle {
     Postgres,
 }
 
-impl TryFrom<&str> for DateStyleDisplayStyle {
-    type Error = PgWireError;
+impl FromStr for DateStyleDisplayStyle {
+    type Err = PgWireError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_lowercase().as_ref() {
             DATE_STYLE_DISPLAY_ISO => Ok(Self::ISO),
             DATE_STYLE_DISPLAY_SQL => Ok(Self::SQL),
@@ -60,6 +71,15 @@ impl TryFrom<&str> for DateStyleDisplayStyle {
             DATE_STYLE_DISPLAY_POSTGRES => Ok(Self::Postgres),
             _ => Err(PgWireError::InvalidOptionValue(value.to_string())),
         }
+    }
+}
+
+/// Alias of [`FromStr`], kept for backward compatibility.
+impl TryFrom<&str> for DateStyleDisplayStyle {
+    type Error = PgWireError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        <Self as FromStr>::from_str(value)
     }
 }
 
@@ -177,6 +197,23 @@ mod tests {
     }
 
     #[test]
+    fn test_date_style_order_parse() {
+        assert!(matches!(
+            " dmy ".parse::<DateStyleOrder>().unwrap(),
+            DateStyleOrder::DMY
+        ));
+        assert!(matches!(
+            "MDY".parse::<DateStyleOrder>().unwrap(),
+            DateStyleOrder::MDY
+        ));
+        assert!(matches!(
+            "YMD".parse::<DateStyleOrder>().unwrap(),
+            DateStyleOrder::YMD
+        ));
+        assert!("invalid".parse::<DateStyleOrder>().is_err());
+    }
+
+    #[test]
     fn test_date_style_display_style_from_str() {
         assert!(matches!(
             DateStyleDisplayStyle::try_from("ISO").unwrap(),
@@ -195,6 +232,27 @@ mod tests {
             DateStyleDisplayStyle::Postgres
         ));
         assert!(DateStyleDisplayStyle::try_from("invalid").is_err());
+    }
+
+    #[test]
+    fn test_date_style_display_style_parse() {
+        assert!(matches!(
+            " ISO ".parse::<DateStyleDisplayStyle>().unwrap(),
+            DateStyleDisplayStyle::ISO
+        ));
+        assert!(matches!(
+            "SQL".parse::<DateStyleDisplayStyle>().unwrap(),
+            DateStyleDisplayStyle::SQL
+        ));
+        assert!(matches!(
+            "German".parse::<DateStyleDisplayStyle>().unwrap(),
+            DateStyleDisplayStyle::German
+        ));
+        assert!(matches!(
+            "POSTGRES".parse::<DateStyleDisplayStyle>().unwrap(),
+            DateStyleDisplayStyle::Postgres
+        ));
+        assert!("invalid".parse::<DateStyleDisplayStyle>().is_err());
     }
 
     #[cfg(feature = "pg-type-chrono")]
