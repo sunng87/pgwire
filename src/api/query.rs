@@ -402,9 +402,10 @@ pub trait ExtendedQueryHandler: Send + Sync {
         // Fetch rows from the portal and send to client
         if needs_fetch {
             let fetch = async {
-                let result = portal.fetch(max_rows).await?;
-                let tag = feed_rows(client, result.response).await?;
-                let completion = if result.suspended {
+                let response = portal.fetch(max_rows).await?;
+                // feed_rows drops the stream, which releases the portal lock.
+                let tag = feed_rows(client, response).await?;
+                let completion = if portal.is_suspended().await {
                     PgWireBackendMessage::PortalSuspended(PortalSuspended)
                 } else {
                     PgWireBackendMessage::CommandComplete(tag.into())
@@ -413,7 +414,9 @@ pub trait ExtendedQueryHandler: Send + Sync {
                 Ok(())
             };
             if let Err(err) = cancellable(&mut cancel_rx, fetch).await {
-                // Drop the stream even if another Arc keeps the portal alive.
+                // The canceled fetch may never have taken the portal's
+                // rows, or may have put them back after a full batch whose
+                // PortalSuspended was not sent. Finish it either way.
                 *portal.state.lock().await = PortalExecutionState::Finished;
                 client.portal_store().rm_portal(portal_name);
                 return Err(err);
@@ -670,47 +673,6 @@ where
         }
     }
     Ok(Tag::new(&response.command_tag).with_rows(rows))
-}
-
-/// Sends up to `max_rows` from the query response, returning `true` if more rows remain.
-pub async fn send_partial_query_response<C>(
-    client: &mut C,
-    results: &mut QueryResponse,
-    max_rows: usize,
-) -> PgWireResult<bool>
-where
-    C: Sink<PgWireBackendMessage> + Unpin,
-    C::Error: Debug,
-    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-{
-    let command_tag = results.command_tag().to_string();
-    let data_rows = results.data_rows();
-
-    let mut rows = 0;
-    let mut suspended = true;
-    while max_rows == 0 || rows < max_rows {
-        if let Some(row) = data_rows.next().await {
-            let row = row?;
-            client.feed(PgWireBackendMessage::DataRow(row)).await?;
-            rows += 1;
-        } else {
-            suspended = false;
-            break;
-        }
-    }
-
-    if suspended {
-        client
-            .send(PgWireBackendMessage::PortalSuspended(PortalSuspended))
-            .await?;
-    } else {
-        let tag = Tag::new(&command_tag).with_rows(rows);
-        client
-            .send(PgWireBackendMessage::CommandComplete(tag.into()))
-            .await?;
-    }
-
-    Ok(suspended)
 }
 
 /// Helper function to send a ReadyForQuery response.
