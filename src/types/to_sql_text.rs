@@ -180,6 +180,26 @@ impl ToSqlText for f64 {
     }
 }
 
+/// Write the text form of a `bytea` value into `out`.
+fn put_bytea_text(bytes: &[u8], mode: ByteaOutput, out: &mut BytesMut) {
+    match mode {
+        ByteaOutput::Hex => {
+            out.put_slice(b"\\x");
+            out.put_slice(hex::encode(bytes).as_bytes());
+        }
+        ByteaOutput::Escape => {
+            bytes.iter().for_each(|b| match b {
+                0..=31 | 127..=255 => {
+                    out.put_slice(b"\\");
+                    out.put_slice(format!("{b:03o}").as_bytes());
+                }
+                92 => out.put_slice(b"\\\\"),
+                32..=126 => out.put_u8(*b),
+            });
+        }
+    }
+}
+
 impl ToSqlText for &[u8] {
     fn to_sql_text(
         &self,
@@ -190,30 +210,14 @@ impl ToSqlText for &[u8] {
         let bytea_output =
             ByteaOutput::try_from(format_options.bytea_output.as_str()).map_err(Box::new)?;
 
-        let mut content = BytesMut::new();
-        match bytea_output {
-            ByteaOutput::Hex => {
-                content.put_slice(b"\\x");
-                content.put_slice(hex::encode(self).as_bytes());
-            }
-            ByteaOutput::Escape => {
-                self.iter().for_each(|b| match b {
-                    0..=31 | 127..=255 => {
-                        content.put_slice(b"\\");
-                        content.put_slice(format!("{b:03o}").as_bytes());
-                    }
-                    92 => content.put_slice(b"\\\\"),
-                    32..=126 => content.put_u8(*b),
-                });
-            }
-        }
-
-        // As an array element the value is enclosed in quotes, and the
-        // array parser treats \" and \\ as escapes, so quotes and
-        // backslashes in the element text (the \x prefix, doubled
-        // backslashes and \ooo octal escapes in escape format, or a
-        // literal quote byte) have to be escaped again.
         if ty == &Type::BYTEA_ARRAY {
+            // As an array element the value is enclosed in quotes, and the
+            // array parser treats \" and \\ as escapes, so quotes and
+            // backslashes in the element text (the \x prefix, doubled
+            // backslashes and \ooo octal escapes in escape format, or a
+            // literal quote byte) have to be escaped again.
+            let mut content = BytesMut::new();
+            put_bytea_text(self, bytea_output, &mut content);
             out.put_u8(b'"');
             for b in &content {
                 if matches!(b, b'"' | b'\\') {
@@ -223,7 +227,8 @@ impl ToSqlText for &[u8] {
             }
             out.put_u8(b'"');
         } else {
-            out.put_slice(&content);
+            // Scalar values write straight into `out`, with no temp buffer.
+            put_bytea_text(self, bytea_output, out);
         }
 
         Ok(IsNull::No)
