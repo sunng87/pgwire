@@ -152,22 +152,15 @@ impl ToSqlText for char {
         &self,
         ty: &Type,
         w: &mut BytesMut,
-        _format_options: &FormatOptions,
+        format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        // A char that is an array delimiter, quote, brace, backslash or
-        // whitespace has to be quoted as an array element, the same way
-        // `&str` elements are: unquoted, `vec![',', 'a']` would be written
-        // as `{,,a}` and read back as three elements.
+        // Delegate to `&str` so a char that is an array delimiter, quote,
+        // brace, backslash or whitespace is quoted as an array element the
+        // same way: unquoted, `vec![',', 'a']` would be written as `{,,a}`
+        // and read back as three elements.
         let mut buf = [0u8; 4];
-        let text = self.encode_utf8(&mut buf);
-        if matches!(ty.kind(), Kind::Array(_)) && QUOTE_CHECK.is_match(text) {
-            w.put_u8(b'"');
-            w.put_slice(QUOTE_ESCAPE.replace_all(text, r#"\$1"#).as_bytes());
-            w.put_u8(b'"');
-        } else {
-            w.put_slice(text.as_bytes());
-        }
-        Ok(IsNull::No)
+        let text: &str = self.encode_utf8(&mut buf);
+        <&str as ToSqlText>::to_sql_text(&text, ty, w, format_options)
     }
 }
 
