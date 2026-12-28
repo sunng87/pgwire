@@ -2,7 +2,8 @@
 //!
 //! * COPY BOTH exchanges data in both directions and allows either side to
 //!   finish first without closing the other direction,
-//! * binary COPY OUT adds a trailer automatically, but COPY BOTH does not,
+//! * binary COPY OUT adds a trailer automatically, unless the stream opts out
+//!   with `CopyResponse::without_binary_trailer()`; COPY BOTH never adds one,
 //! * the header line of `COPY ... WITH (HEADER)` is sent as its own message
 //!   but is not counted in the `COPY n` tag,
 //! * an extended-protocol COPY FROM STDIN is terminated by the client's
@@ -53,6 +54,17 @@ type EchoSender = UnboundedSender<PgWireResult<CopyData>>;
 fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
     if query == "COPY OUT BINARY" {
         return Response::CopyOut(CopyResponse::new(1, 1, stream::empty()));
+    }
+    if query == "COPY OUT PGCOPY" {
+        let output = vec![Ok(CopyData::new(b"PGCOPYROW".as_slice().into()))];
+        return Response::CopyOut(CopyResponse::new(1, 1, stream::iter(output)));
+    }
+    if query == "COPY OUT RAW BINARY" {
+        // A binary stream that is not PGCOPY, e.g. Arrow IPC.
+        let output = vec![Ok(CopyData::new(b"arrow-ipc".as_slice().into()))];
+        return Response::CopyOut(
+            CopyResponse::new(1, 1, stream::iter(output)).without_binary_trailer(),
+        );
     }
     if matches!(query, "COPY OUT CSV HEADER" | "COPY OUT CSV HEADER EMPTY") {
         // Like PostgreSQL's `COPY ... TO STDOUT WITH (FORMAT csv, HEADER)`,
@@ -594,6 +606,34 @@ async fn binary_trailer_is_only_added_to_copy_out() {
     assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
     assert_eq!(client.next_message().await.0, b'c');
     assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+}
+
+#[tokio::test]
+async fn copy_out_binary_trailer_is_default_and_opt_out() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+
+    // CopyOutResponse for binary format with one binary column: format=1.
+    let binary_header = vec![1u8, 0, 1, 0, 1];
+
+    // Default: the PGCOPY trailer follows the stream's frames.
+    client.query("COPY OUT PGCOPY").await;
+    assert_eq!(client.next_message().await, (b'H', binary_header.clone()));
+    assert_eq!(client.next_message().await, (b'd', b"PGCOPYROW".to_vec()));
+    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+
+    // Opt-out: the stream's frames go out unchanged and CopyDone follows the
+    // last one, so no trailer corrupts a raw binary payload.
+    client.query("COPY OUT RAW BINARY").await;
+    assert_eq!(client.next_message().await, (b'H', binary_header));
+    assert_eq!(client.next_message().await, (b'd', b"arrow-ipc".to_vec()));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');
 }
 

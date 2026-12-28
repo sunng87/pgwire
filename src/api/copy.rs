@@ -78,6 +78,7 @@ where
         format,
         columns,
         header,
+        binary_trailer,
         mut data_stream,
     } = resp;
     let copy_resp = CopyOutResponse::new(format, columns as i16, column_formats);
@@ -111,8 +112,8 @@ where
         }
     }
 
-    // Append the PGCOPY trailer here, not in CopyResponse, which also serves COPY BOTH.
-    if format == 1 {
+    // Appended here rather than in `CopyResponse`, which also serves COPY BOTH.
+    if format == 1 && binary_trailer {
         client
             .feed(PgWireBackendMessage::CopyData(
                 CopyEncoder::finish_copy_binary(),
