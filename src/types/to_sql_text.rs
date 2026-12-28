@@ -7,7 +7,7 @@ use bytes::{BufMut, BytesMut};
 #[cfg(feature = "pg-type-chrono")]
 use chrono::offset::Utc;
 #[cfg(feature = "pg-type-chrono")]
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 use lazy_regex::{Lazy, Regex, lazy_regex};
 use pg_interval::Interval;
 #[cfg(feature = "pg-type-serde-json")]
@@ -312,7 +312,16 @@ where
                 ty.clone(),
             )))?,
         };
-        write!(out, "{}", self.format(fmt))?;
+        // PostgreSQL adds the minutes and seconds of the offset when they are
+        // not zero (`+05:30`), but chrono's `%:::z` always drops them.
+        let offset = self.offset().fix().local_minus_utc();
+        if offset % 60 != 0 {
+            write!(out, "{}", self.format(&fmt.replace("%:::z", "%::z")))?;
+        } else if offset % 3600 != 0 {
+            write!(out, "{}", self.format(&fmt.replace("%:::z", "%:z")))?;
+        } else {
+            write!(out, "{}", self.format(fmt))?;
+        }
         Ok(IsNull::No)
     }
 }
@@ -611,6 +620,40 @@ mod test {
             "2023-03-05 10:20:00.000000+08",
             String::from_utf8_lossy(buf.freeze().as_ref())
         );
+    }
+
+    #[test]
+    #[cfg(feature = "pg-type-chrono")]
+    fn test_time_zone_offset_format() {
+        for (seconds, expected) in [
+            (0, "+00"),
+            (-5 * 3600, "-05"),
+            (5 * 3600 + 1800, "+05:30"),
+            (-(3 * 3600 + 1800), "-03:30"),
+            (-1800, "-00:30"),
+            (4772, "+01:19:32"),
+        ] {
+            let date = FixedOffset::east_opt(seconds)
+                .unwrap()
+                .with_ymd_and_hms(2023, 3, 5, 10, 20, 0)
+                .unwrap();
+
+            let mut buf = BytesMut::new();
+            date.to_sql_text(&Type::TIMESTAMPTZ, &mut buf, &FormatOptions::default())
+                .unwrap();
+            assert_eq!(
+                format!("2023-03-05 10:20:00.000000{expected}"),
+                String::from_utf8_lossy(&buf)
+            );
+
+            buf.clear();
+            date.to_sql_text(&Type::TIMETZ, &mut buf, &FormatOptions::default())
+                .unwrap();
+            assert_eq!(
+                format!("10:20:00.000000{expected}"),
+                String::from_utf8_lossy(&buf)
+            );
+        }
     }
 
     #[test]
