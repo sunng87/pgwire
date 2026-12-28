@@ -1,3 +1,5 @@
+#[cfg(feature = "pg-type-chrono")]
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 #[cfg(feature = "pg-type-chrono")]
@@ -7,7 +9,7 @@ use bytes::{BufMut, BytesMut};
 #[cfg(feature = "pg-type-chrono")]
 use chrono::offset::Utc;
 #[cfg(feature = "pg-type-chrono")]
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 use lazy_regex::{Lazy, Regex, lazy_regex};
 use pg_interval::Interval;
 #[cfg(feature = "pg-type-serde-json")]
@@ -286,6 +288,23 @@ impl ToSqlText for SystemTime {
     }
 }
 
+// PostgreSQL renders years before 1 AD with a trailing " BC" and never
+// signs the year, e.g. "0044-03-15 BC" or "10000-01-01". Chrono uses
+// astronomical year numbering (1 BC is year 0, 44 BC is year -43) and
+// formats `%Y` with a sign outside of 0 to 9999, so put the year into the
+// format string for those.
+#[cfg(feature = "pg-type-chrono")]
+fn rewrite_year_format(fmt: &str, year: i32) -> Cow<'_, str> {
+    if (1..=9999).contains(&year) || !fmt.contains("%Y") {
+        Cow::Borrowed(fmt)
+    } else if year < 1 {
+        let year = format!("{:04}", 1 - year);
+        Cow::Owned(format!("{} BC", fmt.replace("%Y", &year)))
+    } else {
+        Cow::Owned(fmt.replace("%Y", &year.to_string()))
+    }
+}
+
 #[cfg(feature = "pg-type-chrono")]
 impl<Tz: TimeZone> ToSqlText for DateTime<Tz>
 where
@@ -315,13 +334,15 @@ where
         // PostgreSQL adds the minutes and seconds of the offset when they are
         // not zero (`+05:30`), but chrono's `%:::z` always drops them.
         let offset = self.offset().fix().local_minus_utc();
-        if offset % 60 != 0 {
-            write!(out, "{}", self.format(&fmt.replace("%:::z", "%::z")))?;
+        let fmt: Cow<'_, str> = if offset % 60 != 0 {
+            Cow::Owned(fmt.replace("%:::z", "%::z"))
         } else if offset % 3600 != 0 {
-            write!(out, "{}", self.format(&fmt.replace("%:::z", "%:z")))?;
+            Cow::Owned(fmt.replace("%:::z", "%:z"))
         } else {
-            write!(out, "{}", self.format(fmt))?;
-        }
+            Cow::Borrowed(fmt)
+        };
+        let fmt = rewrite_year_format(&fmt, self.year());
+        write!(out, "{}", self.format(&fmt))?;
         Ok(IsNull::No)
     }
 }
@@ -347,7 +368,8 @@ impl ToSqlText for NaiveDateTime {
                 ty.clone(),
             )))?,
         };
-        write!(out, "{}", self.format(fmt))?;
+        let fmt = rewrite_year_format(fmt, self.year());
+        write!(out, "{}", self.format(&fmt))?;
         Ok(IsNull::No)
     }
 }
@@ -370,7 +392,8 @@ impl ToSqlText for NaiveDate {
         }
 
         let date_style = DateStyle::new(&format_options.date_style);
-        write!(out, "{}", self.format(date_style.date_format_str()))?;
+        let fmt = rewrite_year_format(date_style.date_format_str(), self.year());
+        write!(out, "{}", self.format(&fmt))?;
         Ok(IsNull::No)
     }
 }
@@ -619,6 +642,138 @@ mod test {
         assert_eq!(
             "2023-03-05 10:20:00.000000+08",
             String::from_utf8_lossy(buf.freeze().as_ref())
+        );
+    }
+
+    #[cfg(feature = "pg-type-chrono")]
+    #[test]
+    fn test_date_time_format_years() {
+        use crate::types::FromSqlText;
+
+        fn encode(value: &impl ToSqlText, ty: &Type, date_style: &str) -> String {
+            let format_options = FormatOptions {
+                date_style: date_style.to_string(),
+                ..Default::default()
+            };
+            let mut buf = BytesMut::new();
+            value.to_sql_text(ty, &mut buf, &format_options).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // chrono year -43 is 44 BC and year 0 is 1 BC
+        let datetimes = [(-43, 3, 15), (0, 2, 29), (2023, 12, 25), (10000, 12, 31)].map(
+            |(year, month, day)| {
+                NaiveDate::from_ymd_opt(year, month, day)
+                    .unwrap()
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap()
+            },
+        );
+
+        // date, timestamp and timestamptz, as PostgreSQL writes them apart
+        // from the fraction digits
+        let cases = [
+            (
+                "ISO, MDY",
+                [
+                    "0044-03-15 BC|0044-03-15 12:00:00.000000 BC|0044-03-15 12:00:00.000000+00 BC",
+                    "0001-02-29 BC|0001-02-29 12:00:00.000000 BC|0001-02-29 12:00:00.000000+00 BC",
+                    "2023-12-25|2023-12-25 12:00:00.000000|2023-12-25 12:00:00.000000+00",
+                    "10000-12-31|10000-12-31 12:00:00.000000|10000-12-31 12:00:00.000000+00",
+                ],
+            ),
+            (
+                "SQL, MDY",
+                [
+                    "03/15/0044 BC|03/15/0044 12:00:00.000000 BC|03/15/0044 12:00:00.000000 UTC BC",
+                    "02/29/0001 BC|02/29/0001 12:00:00.000000 BC|02/29/0001 12:00:00.000000 UTC BC",
+                    "12/25/2023|12/25/2023 12:00:00.000000|12/25/2023 12:00:00.000000 UTC",
+                    "12/31/10000|12/31/10000 12:00:00.000000|12/31/10000 12:00:00.000000 UTC",
+                ],
+            ),
+            (
+                "SQL, DMY",
+                [
+                    "15/03/0044 BC|15/03/0044 12:00:00.000000 BC|15/03/0044 12:00:00.000000 UTC BC",
+                    "29/02/0001 BC|29/02/0001 12:00:00.000000 BC|29/02/0001 12:00:00.000000 UTC BC",
+                    "25/12/2023|25/12/2023 12:00:00.000000|25/12/2023 12:00:00.000000 UTC",
+                    "31/12/10000|31/12/10000 12:00:00.000000|31/12/10000 12:00:00.000000 UTC",
+                ],
+            ),
+            (
+                "German, DMY",
+                [
+                    "15.03.0044 BC|15.03.0044 12:00:00.000000 BC|15.03.0044 12:00:00.000000 UTC BC",
+                    "29.02.0001 BC|29.02.0001 12:00:00.000000 BC|29.02.0001 12:00:00.000000 UTC BC",
+                    "25.12.2023|25.12.2023 12:00:00.000000|25.12.2023 12:00:00.000000 UTC",
+                    "31.12.10000|31.12.10000 12:00:00.000000|31.12.10000 12:00:00.000000 UTC",
+                ],
+            ),
+            (
+                "Postgres, MDY",
+                [
+                    "03-15-0044 BC|Fri Mar 15 12:00:00.000000 0044 BC|Fri Mar 15 12:00:00.000000 0044 UTC BC",
+                    "02-29-0001 BC|Tue Feb 29 12:00:00.000000 0001 BC|Tue Feb 29 12:00:00.000000 0001 UTC BC",
+                    "12-25-2023|Mon Dec 25 12:00:00.000000 2023|Mon Dec 25 12:00:00.000000 2023 UTC",
+                    "12-31-10000|Sun Dec 31 12:00:00.000000 10000|Sun Dec 31 12:00:00.000000 10000 UTC",
+                ],
+            ),
+            (
+                "Postgres, DMY",
+                [
+                    "15-03-0044 BC|Fri 15 Mar 12:00:00.000000 0044 BC|Fri 15 Mar 12:00:00.000000 0044 UTC BC",
+                    "29-02-0001 BC|Tue 29 Feb 12:00:00.000000 0001 BC|Tue 29 Feb 12:00:00.000000 0001 UTC BC",
+                    "25-12-2023|Mon 25 Dec 12:00:00.000000 2023|Mon 25 Dec 12:00:00.000000 2023 UTC",
+                    "31-12-10000|Sun 31 Dec 12:00:00.000000 10000|Sun 31 Dec 12:00:00.000000 10000 UTC",
+                ],
+            ),
+        ];
+        for (style, expected) in cases {
+            let encoded = datetimes.map(|datetime| {
+                let utc = datetime.and_utc();
+                let date = encode(&datetime.date(), &Type::DATE, style);
+                let timestamp = encode(&datetime, &Type::TIMESTAMP, style);
+                assert_eq!(encode(&datetime, &Type::DATE, style), date);
+                assert_eq!(encode(&utc, &Type::DATE, style), date);
+                assert_eq!(encode(&utc, &Type::TIMESTAMP, style), timestamp);
+                let timestamptz = encode(&utc, &Type::TIMESTAMPTZ, style);
+                format!("{date}|{timestamp}|{timestamptz}")
+            });
+            assert_eq!(encoded, expected, "{style}");
+        }
+
+        // BC values round trip through the decoder
+        for datetime in &datetimes[..2] {
+            let format_options = FormatOptions::default();
+            let utc = datetime.and_utc();
+
+            let text = encode(&datetime.date(), &Type::DATE, "ISO, MDY");
+            let decoded =
+                NaiveDate::from_sql_text(&Type::DATE, text.as_bytes(), &format_options).unwrap();
+            assert_eq!(decoded, datetime.date());
+
+            let text = encode(datetime, &Type::TIMESTAMP, "ISO, MDY");
+            let decoded =
+                NaiveDateTime::from_sql_text(&Type::TIMESTAMP, text.as_bytes(), &format_options)
+                    .unwrap();
+            assert_eq!(decoded, *datetime);
+
+            let text = encode(&utc, &Type::TIMESTAMPTZ, "ISO, MDY");
+            let decoded = DateTime::<FixedOffset>::from_sql_text(
+                &Type::TIMESTAMPTZ,
+                text.as_bytes(),
+                &format_options,
+            )
+            .unwrap();
+            assert_eq!(decoded, utc);
+        }
+
+        // the time types have no year
+        let bc = datetimes[0];
+        assert_eq!(encode(&bc, &Type::TIME, "ISO, MDY"), "12:00:00.000000");
+        assert_eq!(
+            encode(&bc.and_utc(), &Type::TIMETZ, "ISO, MDY"),
+            "12:00:00.000000+00"
         );
     }
 
