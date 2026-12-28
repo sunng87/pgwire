@@ -146,7 +146,23 @@ impl_to_sql_text!(i16);
 impl_to_sql_text!(i32);
 impl_to_sql_text!(i64);
 impl_to_sql_text!(u32);
-impl_to_sql_text!(char);
+
+impl ToSqlText for char {
+    fn to_sql_text(
+        &self,
+        ty: &Type,
+        w: &mut BytesMut,
+        format_options: &FormatOptions,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        // Delegate to `&str` so a char that is an array delimiter, quote,
+        // brace, backslash or whitespace is quoted as an array element the
+        // same way: unquoted, `vec![',', 'a']` would be written as `{,,a}`
+        // and read back as three elements.
+        let mut buf = [0u8; 4];
+        let text: &str = self.encode_utf8(&mut buf);
+        <&str as ToSqlText>::to_sql_text(&text, ty, w, format_options)
+    }
+}
 
 impl ToSqlText for f32 {
     fn to_sql_text(

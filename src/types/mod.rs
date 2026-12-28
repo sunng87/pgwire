@@ -224,6 +224,22 @@ mod roundtrip_tests {
             vec![Some('a'), None::<char>, Some('c')],
             &Type::CHAR_ARRAY
         );
+        // Chars that delimit or quote array elements must be quoted,
+        // or they corrupt the array literal on the way back in.
+        test_roundtrip!(
+            Vec<Option<char>>,
+            vec![
+                Some(','),
+                Some('"'),
+                Some('\\'),
+                Some('{'),
+                Some('}'),
+                Some(' '),
+                None::<char>,
+                Some('a'),
+            ],
+            &Type::CHAR_ARRAY
+        );
         test_roundtrip!(
             Vec<Option<bool>>,
             vec![Some(true), None::<bool>, Some(false)],
