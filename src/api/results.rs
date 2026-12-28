@@ -787,6 +787,8 @@ pub struct CopyResponse {
     pub format: i8,
     pub columns: usize,
     pub data_stream: SendableCopyDataStream,
+    /// The stream starts with a header line, which is sent but not counted as a row.
+    pub(crate) header: bool,
 }
 
 impl std::fmt::Debug for CopyResponse {
@@ -794,6 +796,7 @@ impl std::fmt::Debug for CopyResponse {
         f.debug_struct("CopyResponse")
             .field("format", &self.format)
             .field("columns", &self.columns)
+            .field("header", &self.header)
             .finish()
     }
 }
@@ -809,6 +812,7 @@ impl CopyResponse {
             format,
             columns,
             data_stream: Box::pin(data_stream),
+            header: false,
         }
     }
 
@@ -820,6 +824,17 @@ impl CopyResponse {
     /// Get the format code for each column.
     pub fn column_formats(&self) -> Vec<i16> {
         (0..self.columns).map(|_| self.format as i16).collect()
+    }
+
+    /// Declare that the stream starts with a header line, as in text or CSV
+    /// `COPY ... TO STDOUT WITH (HEADER)`.
+    ///
+    /// The header is forwarded to the client as its own `CopyData` message,
+    /// like PostgreSQL does, but it is not counted as a row in the `COPY n`
+    /// command tag. A header followed by no rows reports `COPY 0`.
+    pub fn with_header(mut self, header: bool) -> CopyResponse {
+        self.header = header;
+        self
     }
 }
 

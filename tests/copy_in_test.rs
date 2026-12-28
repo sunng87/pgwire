@@ -3,6 +3,8 @@
 //! * COPY BOTH exchanges data in both directions and allows either side to
 //!   finish first without closing the other direction,
 //! * binary COPY OUT adds a trailer automatically, but COPY BOTH does not,
+//! * the header line of `COPY ... WITH (HEADER)` is sent as its own message
+//!   but is not counted in the `COPY n` tag,
 //! * an extended-protocol COPY FROM STDIN is terminated by the client's
 //!   Sync after CopyDone; the connection must return to normal operation
 //!   (previously the Sync was swallowed in `CopyInProgress` state and the
@@ -51,6 +53,21 @@ type EchoSender = UnboundedSender<PgWireResult<CopyData>>;
 fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
     if query == "COPY OUT BINARY" {
         return Response::CopyOut(CopyResponse::new(1, 1, stream::empty()));
+    }
+    if matches!(query, "COPY OUT CSV HEADER" | "COPY OUT CSV HEADER EMPTY") {
+        // Like PostgreSQL's `COPY ... TO STDOUT WITH (FORMAT csv, HEADER)`,
+        // the header line is its own CopyData message.
+        let mut output = vec![Ok(CopyData::new(b"value\n".as_slice().into()))];
+        if !query.ends_with("EMPTY") {
+            output.push(Ok(CopyData::new(b"1\n".as_slice().into())));
+        }
+        return Response::CopyOut(CopyResponse::new(0, 1, stream::iter(output)).with_header(true));
+    }
+    if query == "COPY BOTH HEADER" {
+        let (tx, rx) = unbounded();
+        client.session_extensions().insert(tx);
+        let header = stream::iter([Ok(CopyData::new(b"value\n".as_slice().into()))]);
+        return Response::CopyBoth(CopyResponse::new(0, 1, header.chain(rx)).with_header(true));
     }
     if query == "COPY BOTH ERROR" {
         let output = stream::iter([
@@ -577,6 +594,49 @@ async fn binary_trailer_is_only_added_to_copy_out() {
     assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
     assert_eq!(client.next_message().await.0, b'c');
     assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+}
+
+#[tokio::test]
+async fn copy_out_header_line_is_not_counted_as_a_row() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+
+    // PostgreSQL sends the header as its own CopyData message and reports
+    // data rows only; pgwire used to report COPY 2 here.
+    client.query("COPY OUT CSV HEADER").await;
+    assert_eq!(client.next_message().await.0, b'H');
+    assert_eq!(client.next_message().await, (b'd', b"value\n".to_vec()));
+    assert_eq!(client.next_message().await, (b'd', b"1\n".to_vec()));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+
+    // A header without rows is COPY 0, not COPY 1.
+    client.query("COPY OUT CSV HEADER EMPTY").await;
+    assert_eq!(client.next_message().await.0, b'H');
+    assert_eq!(client.next_message().await, (b'd', b"value\n".to_vec()));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+}
+
+#[tokio::test]
+async fn copy_both_header_line_is_not_counted_as_a_row() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    client.query("COPY BOTH HEADER").await;
+    assert_eq!(client.next_message().await.0, b'W');
+    // The header line goes out first and is not a row.
+    assert_eq!(client.next_message().await, (b'd', b"value\n".to_vec()));
+    client.copy_data(b"ping").await;
+    assert_eq!(client.next_message().await, (b'd', b"ping".to_vec()));
+    client.copy_data(b"close output").await;
+    assert_eq!(client.next_message().await.0, b'c');
+    client.copy_done().await;
+    assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');
 }
 

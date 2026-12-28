@@ -30,6 +30,7 @@
 //!
 //! # Or use COPY TO STDOUT to receive data
 //! COPY TO STDOUT;
+//! COPY TO STDOUT WITH (FORMAT csv, HEADER);
 //! ```
 
 use std::collections::VecDeque;
@@ -43,7 +44,9 @@ use tokio::net::TcpListener;
 
 use pgwire::api::copy::CopyHandler;
 use pgwire::api::query::SimpleQueryHandler;
-use pgwire::api::results::{CopyEncoder, CopyResponse, FieldFormat, FieldInfo, Response, Tag};
+use pgwire::api::results::{
+    CopyCsvOptions, CopyEncoder, CopyResponse, FieldFormat, FieldInfo, Response, Tag,
+};
 use pgwire::api::{ClientInfo, PgWireConnectionState, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_NOTICE};
 use pgwire::messages::PgWireBackendMessage;
@@ -94,20 +97,33 @@ impl SimpleQueryHandler for DummyProcessor {
                 (Some(2), None),
             ];
 
-            let mut encoder = CopyEncoder::new_binary(schema.clone());
-            // pgwire appends the binary trailer after the last row.
-            let copy_stream = stream::iter(data).map(move |r| {
-                encoder.encode_field(&r.0)?;
-                encoder.encode_field(&r.1)?;
+            // One CopyData per row. The encoder moves into the stream so the
+            // stream can be polled from another task.
+            let rows = move |mut encoder: CopyEncoder| {
+                stream::iter(data).map(move |r| {
+                    encoder.encode_field(&r.0)?;
+                    encoder.encode_field(&r.1)?;
 
-                Ok(encoder.take_copy())
-            });
+                    Ok(encoder.take_copy())
+                })
+            };
 
-            Ok(vec![Response::CopyOut(CopyResponse::new(
-                1, // binary
-                schema.len(),
-                copy_stream,
-            ))])
+            let response = if query.to_ascii_uppercase().contains("CSV") {
+                // COPY TO STDOUT WITH (FORMAT csv, HEADER). Like PostgreSQL, the
+                // header line is its own CopyData message; `with_header` keeps it
+                // out of the row count in the command tag.
+                let encoder = CopyEncoder::new_csv(schema.clone(), CopyCsvOptions::default());
+                let header = stream::iter([Ok(CopyData::new("id,name\n".into()))]);
+                Response::CopyOut(
+                    CopyResponse::new(0, schema.len(), header.chain(rows(encoder)))
+                        .with_header(true),
+                )
+            } else {
+                let encoder = CopyEncoder::new_binary(schema.clone());
+                // pgwire appends the binary trailer after the last row.
+                Response::CopyOut(CopyResponse::new(1, schema.len(), rows(encoder)))
+            };
+            Ok(vec![response])
         } else {
             Ok(vec![Response::Error(Box::new(ErrorInfo::new(
                 SEVERITY_ERROR.to_string(),
