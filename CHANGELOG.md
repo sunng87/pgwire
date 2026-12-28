@@ -30,6 +30,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   setting: scientific notation such as `1e+15` and `1e-05` outside the
   fixed-notation range, no trailing `.0`, the sign of `-0` kept, and `%g`
   rounding and precision when `extra_float_digits <= 0`. [#512]
+- `FromSqlText` for nested arrays, such as `Vec<Option<Vec<Option<String>>>>`,
+  now keeps quoted and escaped elements intact. `{{"a,b",c}}` used to decode
+  to three elements instead of two.
 
 ### Security
 

@@ -577,13 +577,22 @@ fn extract_array_elements_with_nulls(
 
     for ch in input.chars() {
         match ch {
+            // Inside a nested array, quotes and escapes are kept: the nested
+            // literal is parsed again and still needs them.
             '\\' if !escape_next => {
                 escape_next = true;
+                if depth > 0 {
+                    current.push(ch);
+                }
             }
             '"' if !escape_next => {
                 in_quotes = !in_quotes;
-                current_quoted = true;
-                // Don't include the quotes in the output
+                if depth > 0 {
+                    current.push(ch);
+                } else {
+                    // Don't include the quotes in the output
+                    current_quoted = true;
+                }
             }
             '{' if !in_quotes && !escape_next => {
                 depth += 1;
@@ -1214,6 +1223,40 @@ mod tests {
                 "expected error for {sql_text}"
             );
         }
+    }
+
+    #[test]
+    fn test_from_sql_text_for_nested_array_with_quoted_elements() {
+        // Text form, by the array output rules, of
+        // select array[array['a,b', 'c'], array['NULL', null], array['x"y', 'z\w'], array['{}', '']]
+        let sql_text = br#"{{"a,b",c},{"NULL",NULL},{"x\"y","z\\w"},{"{}",""}}"#;
+        let result = Vec::<Option<Vec<Option<String>>>>::from_sql_text(
+            &Type::TEXT_ARRAY,
+            sql_text,
+            &FormatOptions::default(),
+        )
+        .unwrap();
+
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            result,
+            vec![
+                Some(vec![some("a,b"), some("c")]),
+                Some(vec![some("NULL"), None]),
+                Some(vec![some("x\"y"), some("z\\w")]),
+                Some(vec![some("{}"), some("")]),
+            ]
+        );
+
+        let mut out = bytes::BytesMut::new();
+        crate::types::ToSqlText::to_sql_text(
+            &result,
+            &Type::TEXT_ARRAY,
+            &mut out,
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(&out[..], sql_text);
     }
 
     #[test]
