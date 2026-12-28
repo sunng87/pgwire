@@ -25,6 +25,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The `COPY n` command tag of COPY OUT and COPY BOTH no longer counts the
+  header line as a row. Call `CopyResponse::with_header(true)` when the stream
+  starts with a header line, as in text or CSV `COPY ... TO STDOUT WITH
+  (HEADER)`; a header with no rows now reports `COPY 0`. [#531]
 - Text format `f32`/`f64` output (`ToSqlText`, including array elements) now
   matches PostgreSQL's `float4out`/`float8out` for every `extra_float_digits`
   setting: scientific notation such as `1e+15` and `1e-05` outside the

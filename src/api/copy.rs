@@ -77,6 +77,7 @@ where
     let CopyResponse {
         format,
         columns,
+        header,
         mut data_stream,
     } = resp;
     let copy_resp = CopyOutResponse::new(format, columns as i16, column_formats);
@@ -85,12 +86,18 @@ where
         .await?;
 
     let mut rows = 0;
+    // With HEADER, the first message is the header line rather than a row.
+    let mut header_pending = header;
 
     while let Some(copy_data) = data_stream.next().await {
         match copy_data {
             Ok(data) => {
                 if !data.data.is_empty() {
-                    rows += 1;
+                    if header_pending {
+                        header_pending = false;
+                    } else {
+                        rows += 1;
+                    }
                     client.feed(PgWireBackendMessage::CopyData(data)).await?;
                 }
             }
@@ -160,6 +167,7 @@ pub struct CopyBothState {
     output: Option<SendableCopyDataStream>,
     pub(crate) reading: bool,
     pub(crate) extended: bool,
+    header_pending: bool,
     rows: usize,
 }
 
@@ -181,8 +189,15 @@ impl CopyBothState {
             output: Some(output),
             reading: true,
             extended,
+            header_pending: false,
             rows: 0,
         }
+    }
+
+    /// The first output message is a header line, not a row.
+    pub(crate) fn with_header(mut self, header: bool) -> Self {
+        self.header_pending = header;
+        self
     }
 
     pub(crate) async fn next_event(
@@ -222,7 +237,11 @@ impl CopyBothState {
                 }
                 Poll::Ready(Some(Ok(data))) => {
                     bytes += 1 + data.message_length(); // type byte plus message
-                    self.rows += 1;
+                    if self.header_pending {
+                        self.header_pending = false;
+                    } else {
+                        self.rows += 1;
+                    }
                     batch.push(Ok(data));
                 }
             }
@@ -361,5 +380,21 @@ mod tests {
         assert_eq!(batch.len(), 2);
         assert!(!done);
         assert!(copy.poll_output(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn copy_both_header_line_is_not_counted_as_a_row() {
+        let output = stream::iter([
+            Ok(CopyData::new(bytes::Bytes::from_static(b"value\n"))),
+            Ok(CopyData::new(bytes::Bytes::from_static(b"1\n"))),
+        ]);
+        let mut copy = CopyBothState::new(Box::pin(output), false).with_header(true);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let Poll::Ready(CopyEvent::Out { batch, done }) = copy.poll_output(&mut cx) else {
+            panic!("expected a ready batch");
+        };
+        assert_eq!(batch.len(), 2);
+        assert!(done);
+        assert_eq!(copy.rows, 1);
     }
 }
