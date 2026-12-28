@@ -493,13 +493,22 @@ mod roundtrip_tests {
     #[test]
     #[cfg(feature = "pg-type-postgis")]
     fn test_geometry_point() {
-        let point = ::postgis::ewkb::Point {
-            x: 1.0,
-            y: 2.0,
-            srid: None,
-        };
+        let point = ::postgis::ewkb::Point::new(1.0, 2.0);
 
         test_roundtrip!(::postgis::ewkb::Point, point, &Type::TEXT);
+    }
+
+    #[test]
+    #[cfg(feature = "pg-type-postgis")]
+    fn test_geometry_point_with_srid() {
+        let point =
+            ::postgis::srid::WithSrid::new(::postgis::ewkb::Point::new(1.0, 2.0), Some(4326));
+
+        test_roundtrip!(
+            ::postgis::srid::WithSrid<::postgis::ewkb::Point>,
+            point,
+            &Type::TEXT
+        );
     }
 
     #[test]
