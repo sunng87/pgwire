@@ -12,7 +12,7 @@ use crate::messages::copy::{
 use crate::messages::{Message, PgWireBackendMessage, PgWireFrontendMessage};
 
 use super::query::send_ready_for_query;
-use super::results::{CopyEncoder, CopyResponse, SendableCopyDataStream, Tag};
+use super::results::{CopyResponse, CopyRowCount, SendableCopyDataStream, Tag};
 use super::{ClientInfo, PgWireConnectionState};
 
 /// handler for copy messages
@@ -77,8 +77,7 @@ where
     let CopyResponse {
         format,
         columns,
-        header,
-        binary_trailer,
+        row_count,
         mut data_stream,
     } = resp;
     let copy_resp = CopyOutResponse::new(format, columns as i16, column_formats);
@@ -86,19 +85,13 @@ where
         .send(PgWireBackendMessage::CopyOutResponse(copy_resp))
         .await?;
 
-    let mut rows = 0;
-    // With HEADER, the first message is the header line rather than a row.
-    let mut header_pending = header;
+    let mut messages = 0;
 
     while let Some(copy_data) = data_stream.next().await {
         match copy_data {
             Ok(data) => {
                 if !data.data.is_empty() {
-                    if header_pending {
-                        header_pending = false;
-                    } else {
-                        rows += 1;
-                    }
+                    messages += 1;
                     client.feed(PgWireBackendMessage::CopyData(data)).await?;
                 }
             }
@@ -112,20 +105,12 @@ where
         }
     }
 
-    // Appended here rather than in `CopyResponse`, which also serves COPY BOTH.
-    if format == 1 && binary_trailer {
-        client
-            .feed(PgWireBackendMessage::CopyData(
-                CopyEncoder::finish_copy_binary(),
-            ))
-            .await?;
-    }
     let copy_done = CopyDone::new();
     client
         .send(PgWireBackendMessage::CopyDone(copy_done))
         .await?;
 
-    let tag = Tag::new("COPY").with_rows(rows);
+    let tag = Tag::new("COPY").with_rows(row_count.resolve(messages));
     client
         .send(PgWireBackendMessage::CommandComplete(tag.into()))
         .await?;
@@ -168,8 +153,8 @@ pub struct CopyBothState {
     output: Option<SendableCopyDataStream>,
     pub(crate) reading: bool,
     pub(crate) extended: bool,
-    header_pending: bool,
-    rows: usize,
+    row_count: CopyRowCount,
+    messages: usize,
 }
 
 impl Debug for CopyBothState {
@@ -178,7 +163,7 @@ impl Debug for CopyBothState {
             .field("reading", &self.reading)
             .field("writing", &self.output.is_some())
             .field("extended", &self.extended)
-            .field("rows", &self.rows)
+            .field("rows", &self.rows())
             .finish()
     }
 }
@@ -190,15 +175,18 @@ impl CopyBothState {
             output: Some(output),
             reading: true,
             extended,
-            header_pending: false,
-            rows: 0,
+            row_count: CopyRowCount::default(),
+            messages: 0,
         }
     }
 
-    /// The first output message is a header line, not a row.
-    pub(crate) fn with_header(mut self, header: bool) -> Self {
-        self.header_pending = header;
+    pub(crate) fn with_row_count(mut self, row_count: CopyRowCount) -> Self {
+        self.row_count = row_count;
         self
+    }
+
+    fn rows(&self) -> usize {
+        self.row_count.resolve(self.messages)
     }
 
     pub(crate) async fn next_event(
@@ -238,11 +226,7 @@ impl CopyBothState {
                 }
                 Poll::Ready(Some(Ok(data))) => {
                     bytes += 1 + data.message_length(); // type byte plus message
-                    if self.header_pending {
-                        self.header_pending = false;
-                    } else {
-                        self.rows += 1;
-                    }
+                    self.messages += 1;
                     batch.push(Ok(data));
                 }
             }
@@ -299,7 +283,7 @@ impl CopyEvent {
             return Ok(());
         }
         let extended = copy.extended;
-        let tag = Tag::new("COPY").with_rows(copy.rows);
+        let tag = Tag::new("COPY").with_rows(copy.rows());
         client
             .send(PgWireBackendMessage::CommandComplete(tag.into()))
             .await?;
@@ -365,7 +349,7 @@ mod tests {
             };
             assert_eq!(batch.len(), expected);
             assert!(!done);
-            assert_eq!(copy.rows, expected);
+            assert_eq!(copy.rows(), expected);
         }
     }
 
@@ -389,13 +373,15 @@ mod tests {
             Ok(CopyData::new(bytes::Bytes::from_static(b"value\n"))),
             Ok(CopyData::new(bytes::Bytes::from_static(b"1\n"))),
         ]);
-        let mut copy = CopyBothState::new(Box::pin(output), false).with_header(true);
+        let response = CopyResponse::new(0, 1, output).with_header(true);
+        let mut copy =
+            CopyBothState::new(response.data_stream, false).with_row_count(response.row_count);
         let mut cx = Context::from_waker(noop_waker_ref());
         let Poll::Ready(CopyEvent::Out { batch, done }) = copy.poll_output(&mut cx) else {
             panic!("expected a ready batch");
         };
         assert_eq!(batch.len(), 2);
         assert!(done);
-        assert_eq!(copy.rows, 1);
+        assert_eq!(copy.rows(), 1);
     }
 }

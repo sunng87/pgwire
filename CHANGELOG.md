@@ -9,6 +9,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `CopyResponse::with_row_count(n)` sets the logical row count reported in
+  `COPY n` for COPY OUT and COPY BOTH, overriding message counting and
+  `with_header()` without changing the stream.
 - `SimpleOidcValidator::with_audience`, which sets the audience (`aud` claim)
   tokens must be issued for.
 - `FromStr` for the format option types `ByteaOutput`, `DateStyleOrder`,
@@ -18,6 +21,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Breaking: binary COPY OUT no longer appends a PGCOPY trailer. Native binary
+  streams must supply the final `0xffff` field count themselves. If sent as a
+  separate `CopyData` message, use `CopyResponse::with_row_count(n)` with the
+  number of data rows. Other binary formats need no opt-out. Removed
+  `CopyEncoder::finish_copy_binary()` and `CopyResponse::without_binary_trailer()`.
 - Breaking: text format `f32`/`f64` infinities are now `Infinity` /
   `-Infinity`, as
   PostgreSQL sends them, instead of `inf` / `-inf`. `FromSqlText` already
