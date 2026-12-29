@@ -789,6 +789,8 @@ pub struct CopyResponse {
     pub data_stream: SendableCopyDataStream,
     /// The stream starts with a header line, which is sent but not counted as a row.
     pub(crate) header: bool,
+    /// The server appends the PGCOPY trailer to binary COPY OUT.
+    pub(crate) binary_trailer: bool,
 }
 
 impl std::fmt::Debug for CopyResponse {
@@ -797,13 +799,17 @@ impl std::fmt::Debug for CopyResponse {
             .field("format", &self.format)
             .field("columns", &self.columns)
             .field("header", &self.header)
+            .field("binary_trailer", &self.binary_trailer)
             .finish()
     }
 }
 
 impl CopyResponse {
-    /// Create a copy response. The server appends the binary trailer for COPY OUT
-    /// only. COPY BOTH forwards the stream's payloads unchanged.
+    /// Create a copy response. The server appends the PGCOPY trailer for binary
+    /// COPY OUT only. COPY BOTH forwards the stream's payloads unchanged.
+    ///
+    /// Call [`CopyResponse::without_binary_trailer`] when a binary stream is not
+    /// PGCOPY, such as Arrow IPC.
     pub fn new<S>(format: i8, columns: usize, data_stream: S) -> CopyResponse
     where
         S: Stream<Item = PgWireResult<CopyData>> + Send + Sync + 'static,
@@ -813,6 +819,7 @@ impl CopyResponse {
             columns,
             data_stream: Box::pin(data_stream),
             header: false,
+            binary_trailer: true,
         }
     }
 
@@ -834,6 +841,15 @@ impl CopyResponse {
     /// command tag. A header followed by no rows reports `COPY 0`.
     pub fn with_header(mut self, header: bool) -> CopyResponse {
         self.header = header;
+        self
+    }
+
+    /// Do not append the PGCOPY trailer to a binary COPY OUT stream.
+    ///
+    /// The stream's `CopyData` payloads are then forwarded exactly as produced,
+    /// for binary formats that are not PGCOPY, such as Arrow IPC.
+    pub fn without_binary_trailer(mut self) -> CopyResponse {
+        self.binary_trailer = false;
         self
     }
 }
