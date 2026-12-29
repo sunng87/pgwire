@@ -5,7 +5,8 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use futures::{FutureExt, Sink, Stream, channel::mpsc, poll, stream};
+use bytes::BytesMut;
+use futures::{FutureExt, Sink, Stream, StreamExt, channel::mpsc, poll, stream};
 use tokio::io::{AsyncReadExt, DuplexStream, duplex};
 use tokio_util::codec::Framed;
 
@@ -18,11 +19,11 @@ use pgwire::api::{
     ClientInfo, ClientPortalStore, ConnectionHandle, DefaultClient, PgWireConnectionState,
 };
 use pgwire::error::{PgWireError, PgWireResult};
-use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::data::DataRow;
 use pgwire::messages::extendedquery::Execute;
 use pgwire::messages::response::TransactionStatus;
 use pgwire::messages::simplequery::Query;
+use pgwire::messages::{DecodeContext, PgWireBackendMessage};
 use pgwire::tokio::server::{PgWireMessageServerCodec, process_error};
 
 struct StreamingHandler(Mutex<Option<QueryResponse>>);
@@ -150,26 +151,6 @@ async fn cancel_after_transaction_boundary_reports_correct_ready_status() {
 }
 
 #[tokio::test]
-async fn dropping_a_direct_fetch_invalidates_the_cursor() {
-    // Stop either waiting for another row or yielding during a ready batch.
-    for available in [1, 2000] {
-        let stmt = StoredStatement::new("s".into(), "SELECT 1".to_owned(), vec![]);
-        let portal = Portal::new_cursor("p".into(), Arc::new(stmt));
-        let (tx, rx) = mpsc::unbounded();
-        for _ in 0..available {
-            tx.unbounded_send(Ok(DataRow::default())).unwrap();
-        }
-        portal.start(QueryResponse::new(Arc::default(), rx)).await;
-        assert!(portal.fetch(1500).now_or_never().is_none());
-        assert!(tx.is_closed());
-        assert!(matches!(
-            *portal.state.lock().await,
-            PortalExecutionState::Finished
-        ));
-    }
-}
-
-#[tokio::test]
 async fn cancel_initial_and_resumed_portal_fetch() {
     for resume in [false, true] {
         let (io, _peer) = duplex(4096);
@@ -228,4 +209,86 @@ async fn cancel_while_writing_rows() {
         handler.on_query(&mut client, Query::new("SELECT 1".into())),
     )
     .await;
+}
+
+#[tokio::test]
+async fn fetch_resumes_only_after_a_complete_batch() {
+    let stmt = StoredStatement::new("s".into(), "SELECT 1".to_owned(), vec![]);
+    let portal = Portal::new_cursor("p".into(), Arc::new(stmt));
+    let rows = stream::iter((0..5).map(|_| Ok(DataRow::default())));
+    portal.start(QueryResponse::new(Arc::default(), rows)).await;
+
+    let mut batch = portal.fetch(2).await.unwrap();
+    assert_eq!(batch.data_rows().count().await, 2);
+    drop(batch);
+    assert!(portal.is_suspended().await);
+
+    // Stopping before the end of the batch must not leave a resumable cursor.
+    let mut batch = portal.fetch(2).await.unwrap();
+    batch.data_rows().next().await.unwrap().unwrap();
+    drop(batch);
+    assert!(matches!(
+        *portal.state.lock().await,
+        PortalExecutionState::Finished
+    ));
+    let mut batch = portal.fetch(2).await.unwrap();
+    assert_eq!(batch.data_rows().count().await, 0);
+}
+
+#[tokio::test]
+async fn cancel_simple_cursor_fetch_finishes_the_cursor() {
+    let (io, _peer) = duplex(4096);
+    let (mut client, handle) = client(io);
+    let stmt = StoredStatement::new("s".into(), "SELECT 1".to_owned(), vec![]);
+    let portal = Portal::new_cursor("c".into(), Arc::new(stmt));
+    let (tx, rx) = mpsc::unbounded();
+    tx.unbounded_send(Ok(DataRow::default())).unwrap();
+    portal.start(QueryResponse::new(Arc::default(), rx)).await;
+    let handler = StreamingHandler(Mutex::new(Some(portal.fetch(10).await.unwrap())));
+    cancel(
+        &handle,
+        handler.on_query(&mut client, Query::new("FETCH 10 FROM c".into())),
+    )
+    .await;
+    assert!(tx.is_closed());
+    assert!(matches!(
+        *portal.state.lock().await,
+        PortalExecutionState::Finished
+    ));
+}
+
+#[tokio::test]
+async fn execute_reports_suspension_from_portal_state() {
+    let (io, mut peer) = duplex(4096);
+    let (mut client, _handle) = client(io);
+    let rows = stream::iter([Ok(DataRow::default()), Ok(DataRow::default())]);
+    let handler = StreamingHandler::new(rows);
+    let stmt = StoredStatement::new("s".into(), "SELECT 1".into(), vec![]);
+    client
+        .portal_store()
+        .put_portal(Arc::new(Portal::new_cursor("p".into(), Arc::new(stmt))));
+    for _ in 0..3 {
+        handler
+            .on_execute(&mut client, Execute::new(Some("p".into()), 1))
+            .await
+            .unwrap();
+    }
+    drop(client);
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).await.unwrap();
+    let mut wire = BytesMut::from(&wire[..]);
+    let mut messages = Vec::new();
+    while let Some(message) =
+        PgWireBackendMessage::decode(&mut wire, &DecodeContext::default()).unwrap()
+    {
+        messages.push(message);
+    }
+    // The second batch ends exactly at the last row: like PostgreSQL, it
+    // suspends and the next Execute completes with no rows.
+    use PgWireBackendMessage as M;
+    assert!(matches!(
+        &messages[..],
+        [M::DataRow(_), M::PortalSuspended(_), M::DataRow(_), M::PortalSuspended(_), M::CommandComplete(done)]
+            if done.tag == "SELECT 0"
+    ));
 }

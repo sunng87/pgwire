@@ -230,10 +230,7 @@ async fn handle_fetch(
         portal.start(response).await;
     }
 
-    let fetch_result = portal.fetch(count).await?;
-    println!("  -> Fetched rows, has_more: {}", fetch_result.suspended);
-
-    Ok(vec![Response::Query(fetch_result.response)])
+    Ok(vec![Response::Query(portal.fetch(count).await?)])
 }
 
 fn handle_close(

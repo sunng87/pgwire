@@ -7,7 +7,7 @@ use postgres_types::FromSqlOwned;
 use tokio::sync::Mutex;
 
 use crate::api::Type;
-use crate::api::results::{QueryResponse, ROW_YIELD_INTERVAL};
+use crate::api::results::QueryResponse;
 use crate::error::{PgWireError, PgWireResult};
 use crate::messages::data::FORMAT_CODE_BINARY;
 use crate::messages::extendedquery::Bind;
@@ -39,13 +39,6 @@ pub enum PortalExecutionState {
     // tag and data stream
     Suspended(QueryResponse),
     Finished,
-}
-
-/// Result of fetching rows from a portal in `Suspended` state.
-#[derive(Debug)]
-pub struct FetchResult {
-    pub response: QueryResponse,
-    pub suspended: bool,
 }
 
 /// Column format specification for parameters or result columns.
@@ -193,69 +186,60 @@ impl<S: Clone> Portal<S> {
         *state = PortalExecutionState::Suspended(response);
     }
 
-    /// Fetch up to `max_rows` from a portal's suspended state.
+    /// Stream up to `max_rows` rows from a portal's suspended state.
     ///
-    /// Returns a [`FetchResult`] containing the rows, the row schema, and
-    /// whether the portal is still suspended (has more rows). When the
-    /// underlying stream is exhausted, the portal transitions to `Finished`.
-    /// When `max_rows` is 0, all remaining rows are fetched.
+    /// Rows are pulled from the portal only as the returned stream is
+    /// polled, so a consumer that stops early never skips rows it did not
+    /// deliver. When `max_rows` is 0, all remaining rows are streamed. A
+    /// `Finished` portal yields an empty stream.
+    ///
+    /// The portal stays locked while the stream is alive. It becomes
+    /// resumable again only if the stream is polled to its end after yielding
+    /// `max_rows` rows; [`is_suspended()`](Self::is_suspended) tells whether
+    /// it did. Dropping the stream early (e.g. on cancellation or timeout) or
+    /// a row error finishes the portal.
     ///
     /// Returns an error if the portal is in `Initial` state (call
-    /// [`start()`](Self::start) first) or if the stream yields an error.
-    ///
-    /// Once fetching begins, dropping the fetch future or encountering a stream
-    /// error finishes the portal. A partially consumed batch cannot be resumed.
-    pub async fn fetch(&self, max_rows: usize) -> PgWireResult<FetchResult> {
-        let mut state = self.state.lock().await;
-
-        // Own the stream across awaits so cancellation drops it. Only a
-        // successful partial fetch puts it back for the next caller.
-        match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
+    /// [`start()`](Self::start) first).
+    pub async fn fetch(&self, max_rows: usize) -> PgWireResult<QueryResponse> {
+        let mut state = self.state.clone().lock_owned().await;
+        let response = match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
             PortalExecutionState::Initial => {
                 *state = PortalExecutionState::Initial;
-                Err(PgWireError::PortalNotStarted)
+                return Err(PgWireError::PortalNotStarted);
             }
-            PortalExecutionState::Finished => Ok(FetchResult {
-                response: QueryResponse::new(Arc::new(vec![]), futures::stream::empty()),
-                suspended: false,
-            }),
-            PortalExecutionState::Suspended(mut response) => {
-                let command_tag = response.command_tag().to_owned();
-                let row_schema = response.row_schema();
-                let data_rows = response.data_rows();
-
-                let mut rows = Vec::with_capacity(if max_rows == 0 { 256 } else { max_rows });
-                let mut suspended = true;
-                while max_rows == 0 || rows.len() < max_rows {
-                    if let Some(row) = data_rows.next().await {
-                        rows.push(row?);
-                        // Let cancellation run even if an unbounded fetch never
-                        // has to wait for its next row.
-                        if rows.len() % ROW_YIELD_INTERVAL == 0 {
-                            tokio::task::yield_now().await;
-                        }
-                    } else {
-                        suspended = false;
-                        break;
-                    }
-                }
-
-                if suspended {
-                    *state = PortalExecutionState::Suspended(response);
-                }
-
-                let result_response = QueryResponse {
-                    command_tag,
-                    row_schema,
-                    data_rows: Box::pin(futures::stream::iter(rows.into_iter().map(Ok))),
-                };
-
-                Ok(FetchResult {
-                    response: result_response,
-                    suspended,
-                })
+            PortalExecutionState::Finished => {
+                return Ok(QueryResponse::new(Arc::default(), futures::stream::empty()));
             }
-        }
+            PortalExecutionState::Suspended(response) => response,
+        };
+        let command_tag = response.command_tag.clone();
+        let row_schema = response.row_schema();
+        let rows = futures::stream::unfold(Some((state, response, 0)), move |acc| async move {
+            let (mut state, mut response, fetched) = acc?;
+            if max_rows != 0 && fetched == max_rows {
+                *state = PortalExecutionState::Suspended(response);
+                return None;
+            }
+            match response.data_rows().next().await? {
+                Ok(row) => Some((Ok(row), Some((state, response, fetched + 1)))),
+                // Releases the lock with the portal still Finished.
+                Err(e) => Some((Err(e), None)),
+            }
+        });
+        Ok(QueryResponse {
+            command_tag,
+            row_schema,
+            data_rows: Box::pin(rows),
+        })
+    }
+
+    /// Whether the portal has more rows to fetch.
+    ///
+    /// This waits for the stream returned by [`fetch()`](Self::fetch) to be
+    /// dropped, so call it only after consuming or dropping that stream.
+    pub async fn is_suspended(&self) -> bool {
+        matches!(*self.state.lock().await, PortalExecutionState::Suspended(_))
     }
 }
 
