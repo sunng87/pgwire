@@ -44,6 +44,36 @@ jobs:
     - name: Lint with optional types
       run: cargo clippy --all-targets --no-default-features --features server-api,pg-type-postgis,pg-type-chrono,pg-type-jiff,pg-type-uuid -- -D warnings
 
+  # The `stable` x `ubuntu-latest` leg of `test`, split out as its own job so the
+  # Linux-only integration jobs below can start as soon as it finishes instead
+  # of waiting for the whole matrix (the macOS/Windows legs are the slow ones).
+  # The matrix-style name keeps the reported check name unchanged.
+  test-linux:
+    name: Test (stable, ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions-rs/toolchain@v1
+      with:
+        toolchain: stable
+        override: true
+    - name: Build and run tests on default feature set
+      run: cargo test
+    - name: Run tests on minimal feature set
+      run: cargo test --no-default-features
+    - name: Run tests without tls
+      run: cargo test --no-default-features --features server-api
+    - name: Run tests with optional types
+      run: cargo test --lib --no-default-features --features server-api,pg-type-postgis,pg-type-chrono,pg-type-jiff,pg-type-uuid
+    - name: Run tests on additional ring feature set
+      run: cargo test --no-default-features --features server-api-ring
+    - name: Run tests for client api
+      run: cargo test --features client-api-aws-lc-rs
+    - name: Run tests for the OIDC validator
+      run: cargo test --features simple-oidc-validator simple_oidc_validator
+    - name: Run check sqlite example
+      run: cargo check --all-targets --features _sqlite,_bundled
+
   test:
     name: Test
     runs-on: ${{ matrix.os }}
@@ -51,6 +81,9 @@ jobs:
       matrix:
         rust: [stable, nightly]
         os: [ubuntu-latest, windows-latest, macos-latest]
+        exclude:
+          - rust: stable
+            os: ubuntu-latest # runs in the test-linux job above
     steps:
     - uses: actions/checkout@v4
     - uses: actions-rs/toolchain@v1
@@ -79,7 +112,7 @@ jobs:
     name: Integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [test]
+    needs: [test-linux]
     steps:
     - uses: actions/checkout@v6
     - uses: DeterminateSystems/nix-installer-action@main
@@ -90,7 +123,7 @@ jobs:
     name: Client API integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [test]
+    needs: [test-linux]
     services:
       postgres:
         image: postgres:18
