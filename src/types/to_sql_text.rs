@@ -305,6 +305,25 @@ fn rewrite_year_format(fmt: &str, year: i32) -> Cow<'_, str> {
     }
 }
 
+/// Write formatted date and time text into `out`, quoted like any other text
+/// when it is an array element with a space, e.g. `{"0044-03-15 BC"}`.
+#[cfg(feature = "pg-type-chrono")]
+fn write_date_time_text(
+    text: impl fmt::Display,
+    ty: &Type,
+    out: &mut BytesMut,
+    format_options: &FormatOptions,
+) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+    use std::fmt::Write;
+
+    if matches!(ty.kind(), Kind::Array(_)) {
+        text.to_string().to_sql_text(ty, out, format_options)
+    } else {
+        write!(out, "{text}")?;
+        Ok(IsNull::No)
+    }
+}
+
 #[cfg(feature = "pg-type-chrono")]
 impl<Tz: TimeZone> ToSqlText for DateTime<Tz>
 where
@@ -317,7 +336,6 @@ where
         format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
         use crate::types::format::date_style::DateStyle;
-        use std::fmt::Write;
 
         let date_style = DateStyle::new(&format_options.date_style);
 
@@ -342,8 +360,7 @@ where
             Cow::Borrowed(fmt)
         };
         let fmt = rewrite_year_format(&fmt, self.year());
-        write!(out, "{}", self.format(&fmt))?;
-        Ok(IsNull::No)
+        write_date_time_text(self.format(&fmt), ty, out, format_options)
     }
 }
 
@@ -356,7 +373,6 @@ impl ToSqlText for NaiveDateTime {
         format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
         use crate::types::format::date_style::DateStyle;
-        use std::fmt::Write;
 
         let date_style = DateStyle::new(&format_options.date_style);
 
@@ -369,8 +385,7 @@ impl ToSqlText for NaiveDateTime {
             )))?,
         };
         let fmt = rewrite_year_format(fmt, self.year());
-        write!(out, "{}", self.format(&fmt))?;
-        Ok(IsNull::No)
+        write_date_time_text(self.format(&fmt), ty, out, format_options)
     }
 }
 
@@ -383,7 +398,6 @@ impl ToSqlText for NaiveDate {
         format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
         use crate::types::format::date_style::DateStyle;
-        use std::fmt::Write;
 
         if !matches!(*ty, Type::DATE | Type::DATE_ARRAY) {
             return Err(Box::new(postgres_types::WrongType::new::<NaiveDate>(
@@ -393,8 +407,7 @@ impl ToSqlText for NaiveDate {
 
         let date_style = DateStyle::new(&format_options.date_style);
         let fmt = rewrite_year_format(date_style.date_format_str(), self.year());
-        write!(out, "{}", self.format(&fmt))?;
-        Ok(IsNull::No)
+        write_date_time_text(self.format(&fmt), ty, out, format_options)
     }
 }
 
@@ -767,6 +780,50 @@ mod test {
             .unwrap();
             assert_eq!(decoded, utc);
         }
+
+        // array elements with a space are quoted
+        let datetimes_with_bc = vec![datetimes[0], datetimes[2]];
+        let dates = datetimes_with_bc
+            .iter()
+            .map(|d| d.date())
+            .collect::<Vec<_>>();
+        let utcs = datetimes_with_bc
+            .iter()
+            .map(|d| d.and_utc())
+            .collect::<Vec<_>>();
+        let cases = [
+            (
+                "ISO, MDY",
+                r#"{"0044-03-15 BC",2023-12-25}"#,
+                r#"{"0044-03-15 12:00:00.000000 BC","2023-12-25 12:00:00.000000"}"#,
+                r#"{"0044-03-15 12:00:00.000000+00 BC","2023-12-25 12:00:00.000000+00"}"#,
+            ),
+            (
+                "Postgres, MDY",
+                r#"{"03-15-0044 BC",12-25-2023}"#,
+                r#"{"Fri Mar 15 12:00:00.000000 0044 BC","Mon Dec 25 12:00:00.000000 2023"}"#,
+                r#"{"Fri Mar 15 12:00:00.000000 0044 UTC BC","Mon Dec 25 12:00:00.000000 2023 UTC"}"#,
+            ),
+        ];
+        for (style, date, timestamp, timestamptz) in cases {
+            assert_eq!(encode(&dates, &Type::DATE_ARRAY, style), date);
+            assert_eq!(encode(&datetimes_with_bc, &Type::DATE_ARRAY, style), date);
+            assert_eq!(encode(&utcs, &Type::DATE_ARRAY, style), date);
+            assert_eq!(
+                encode(&datetimes_with_bc, &Type::TIMESTAMP_ARRAY, style),
+                timestamp
+            );
+            assert_eq!(encode(&utcs, &Type::TIMESTAMP_ARRAY, style), timestamp);
+            assert_eq!(encode(&utcs, &Type::TIMESTAMPTZ_ARRAY, style), timestamptz);
+        }
+        let text = encode(&datetimes_with_bc, &Type::TIMESTAMP_ARRAY, "ISO, MDY");
+        let decoded = Vec::<Option<NaiveDateTime>>::from_sql_text(
+            &Type::TIMESTAMP_ARRAY,
+            text.as_bytes(),
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(decoded, [Some(datetimes[0]), Some(datetimes[2])]);
 
         // the time types have no year
         let bc = datetimes[0];
