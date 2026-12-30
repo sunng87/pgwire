@@ -57,6 +57,10 @@ impl<S> PgWireMessageServerCodec<S> {
             awaiting_frontend_ssl: awaiting_ssl,
             awaiting_frontend_startup: awaiting_ssl
                 || matches!(state, PgWireConnectionState::AwaitingStartup),
+            authentication_in_progress: matches!(
+                state,
+                PgWireConnectionState::AuthenticationInProgress
+            ),
             ..DecodeContext::default()
         }
     }

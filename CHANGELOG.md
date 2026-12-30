@@ -15,6 +15,9 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   `DateStyleDisplayStyle`, `IntervalStyle` and `ExtraFloatDigits`, so values
   can be parsed with `"hex".parse::<ByteaOutput>()`. The existing
   `TryFrom<&str>` impls are kept and delegate to it.
+- `DecodeContext::authentication_in_progress`, which limits frontend frames to
+  the size of a password message while set. The server sets it from the
+  `AuthenticationInProgress` connection state.
 
 ### Changed
 
@@ -25,6 +28,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Server: refuse a frontend frame larger than a password message as soon as
+  its header arrives while authentication is in progress, instead of decoding
+  every message type at its own limit. Previously a client that had not
+  authenticated could declare a `Query`, `Parse`, `Bind` or `CopyData` frame
+  of up to 1 GiB and make the server buffer it until the 60 second startup
+  timeout, on every connection, with no credentials.
+  [GHSA-8rj9-9hhv-8qxc]
 - The `COPY n` command tag of COPY OUT and COPY BOTH no longer counts the
   header line as a row. Call `CopyResponse::with_header(true)` when the stream
   starts with a header line, as in text or CSV `COPY ... TO STDOUT WITH
