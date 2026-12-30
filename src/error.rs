@@ -63,6 +63,8 @@ pub enum PgWireError {
     PortalNotFound(String),
     #[error("Cannot fetch portal in its Initial state, call start() first")]
     PortalNotStarted,
+    #[error("portal \"{0}\" cannot be run")]
+    PortalAlreadyCompleted(String),
     #[error("Statement not found for name: {0}")]
     StatementNotFound(String),
     #[error("Parameter index out of bound: {0}")]
@@ -391,6 +393,7 @@ impl PgWireError {
             | PgWireError::ProxyProtocolError(_) => SEVERITY_FATAL,
             PgWireError::PortalNotFound(_)
             | PgWireError::PortalNotStarted
+            | PgWireError::PortalAlreadyCompleted(_)
             | PgWireError::StatementNotFound(_)
             | PgWireError::ParameterIndexOutOfBound(_)
             | PgWireError::InvalidRustTypeForParameter(_)
@@ -438,6 +441,7 @@ impl PgWireError {
             | PgWireError::ApiError(_) => "XX000",
             PgWireError::IoError(_) => "58030",
             PgWireError::PortalNotFound(_) | PgWireError::StatementNotFound(_) => "26000",
+            PgWireError::PortalAlreadyCompleted(_) => "55000",
             PgWireError::ParameterIndexOutOfBound(_)
             | PgWireError::InvalidRustTypeForParameter(_)
             | PgWireError::InvalidOptionValue(_) => "22023",

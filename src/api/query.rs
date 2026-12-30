@@ -280,6 +280,8 @@ pub trait ExtendedQueryHandler: Send + Sync {
     /// The default implementation delegates the query to `self::do_query` and
     /// sends response messages according to `Response` from `self::do_query`.
     /// Empty portals answer `EmptyQueryResponse` and never reach `do_query`.
+    /// A portal that has already run to completion answers 55000 `portal cannot
+    /// run` instead of executing again, like PostgreSQL.
     /// With a registered [`ConnectionHandle`], each `Execute` is cancellable,
     /// including when fetching more rows from a suspended portal.
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
@@ -328,6 +330,14 @@ pub trait ExtendedQueryHandler: Send + Sync {
         };
         // Each Execute needs its own receiver, even when resuming a portal.
         let mut cancel_rx = get_cancel_receiver(client).await;
+
+        if matches!(
+            portal.state().lock().await.deref(),
+            PortalExecutionState::Finished
+        ) {
+            return Err(PgWireError::PortalAlreadyCompleted(portal_name.to_owned()));
+        }
+
         // Execute query if the portal hasn't been started yet
         let needs_fetch = if matches!(
             portal.state().lock().await.deref(),
@@ -352,16 +362,19 @@ pub trait ExtendedQueryHandler: Send + Sync {
                 }
                 Response::Execution(tag) => {
                     send_execution_response(client, tag).await?;
+                    portal.finish().await;
                     false
                 }
                 Response::TransactionStart(tag) => {
                     send_execution_response(client, tag).await?;
                     transaction_status = transaction_status.to_in_transaction_state();
+                    portal.finish().await;
                     false
                 }
                 Response::TransactionEnd(tag) => {
                     send_execution_response(client, tag).await?;
                     transaction_status = transaction_status.to_idle_state();
+                    portal.finish().await;
 
                     // remove unnamed portal when transaction ends
                     client.portal_store().rm_portal(DEFAULT_NAME);
@@ -391,7 +404,7 @@ pub trait ExtendedQueryHandler: Send + Sync {
                 }
             }
         } else {
-            // Suspended or Finished — fetch remaining rows
+            // Suspended — fetch remaining rows
             true
         };
 
@@ -932,6 +945,8 @@ mod extended_empty_query_tests {
                     PgWireBackendMessage::ParameterDescription(_) => "ParameterDescription",
                     PgWireBackendMessage::NoData(_) => "NoData",
                     PgWireBackendMessage::CommandComplete(_) => "CommandComplete",
+                    PgWireBackendMessage::DataRow(_) => "DataRow",
+                    PgWireBackendMessage::PortalSuspended(_) => "PortalSuspended",
                     PgWireBackendMessage::ReadyForQuery(_) => "ReadyForQuery",
                     _ => "other",
                 })
@@ -1098,13 +1113,28 @@ mod extended_empty_query_tests {
 
     struct TestHandler {
         parser: Arc<RecordingParser>,
+        rows: Option<usize>,
+        queries: Mutex<Vec<String>>,
     }
 
     impl TestHandler {
         fn new() -> Self {
             TestHandler {
                 parser: Arc::new(RecordingParser::default()),
+                rows: None,
+                queries: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_rows(rows: usize) -> Self {
+            TestHandler {
+                rows: Some(rows),
+                ..TestHandler::new()
+            }
+        }
+
+        fn queries(&self) -> Vec<String> {
+            self.queries.lock().unwrap().clone()
         }
     }
 
@@ -1120,7 +1150,7 @@ mod extended_empty_query_tests {
         async fn do_query<C>(
             &self,
             _client: &mut C,
-            _portal: &Portal<Self::Statement>,
+            portal: &Portal<Self::Statement>,
             _max_rows: usize,
         ) -> PgWireResult<Response>
         where
@@ -1129,7 +1159,19 @@ mod extended_empty_query_tests {
             C::Error: Debug,
             PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
         {
-            Ok(Response::Execution(Tag::new("OK")))
+            self.queries
+                .lock()
+                .unwrap()
+                .push(portal.statement.statement.clone());
+            match self.rows {
+                Some(rows) => Ok(Response::Query(QueryResponse::new(
+                    Arc::default(),
+                    futures::stream::iter(
+                        (0..rows).map(|_| Ok(crate::messages::data::DataRow::default())),
+                    ),
+                ))),
+                None => Ok(Response::Execution(Tag::new("OK"))),
+            }
         }
     }
 
@@ -1543,5 +1585,97 @@ mod extended_empty_query_tests {
             .await
             .unwrap();
         assert_eq!(client.sent()[1..], ["BindComplete", "EmptyQueryResponse"]);
+    }
+
+    /// A portal that completed a non-row command is not executed again: the
+    /// second `Execute` answers 55000 and the portal stays describable and
+    /// closable, like PostgreSQL. [#540]
+    #[tokio::test]
+    async fn completed_portal_is_not_executed_again() {
+        let handler = TestHandler::new();
+        let mut client = TestClient::new();
+        client.set_transaction_status(TransactionStatus::Transaction);
+
+        handler
+            .on_parse(&mut client, parse(Some("s"), "UPDATE t SET n=n+1"))
+            .await
+            .unwrap();
+        handler
+            .on_bind(&mut client, bind(Some("p"), Some("s")))
+            .await
+            .unwrap();
+        let execute = || Execute {
+            name: Some("p".to_owned()),
+            max_rows: 0,
+        };
+
+        handler.on_execute(&mut client, execute()).await.unwrap();
+        assert_eq!(
+            client.sent(),
+            ["ParseComplete", "BindComplete", "CommandComplete"]
+        );
+        assert_eq!(handler.queries(), ["UPDATE t SET n=n+1"]);
+
+        handler
+            ._on_describe(&mut client, describe(TARGET_TYPE_BYTE_PORTAL, Some("p")))
+            .await
+            .unwrap();
+        assert_eq!(client.sent()[3..], ["NoData"]);
+
+        let err = handler
+            .on_execute(&mut client, execute())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PgWireError::PortalAlreadyCompleted(ref name) if name == "p"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(err.severity(), SEVERITY_ERROR);
+        assert_eq!(err.code(), "55000");
+        assert_eq!(err.to_string(), "portal \"p\" cannot be run");
+
+        assert_eq!(handler.queries(), ["UPDATE t SET n=n+1"]);
+        assert_eq!(client.sent()[3..], ["NoData"]);
+
+        handler
+            .on_close(&mut client, close(TARGET_TYPE_BYTE_PORTAL, Some("p")))
+            .await
+            .unwrap();
+        assert_eq!(client.sent()[4..], ["CloseComplete"]);
+    }
+
+    /// A row-returning portal drained to `CommandComplete` is completed as
+    /// well: another `Execute` is rejected instead of sending a second
+    /// `CommandComplete`. [#540]
+    #[tokio::test]
+    async fn drained_row_portal_is_not_executed_again() {
+        let handler = TestHandler::with_rows(2);
+        let mut client = TestClient::new();
+        let execute = |max_rows| Execute {
+            name: Some("p".to_owned()),
+            max_rows,
+        };
+
+        handler
+            .on_parse(&mut client, parse(Some("s"), "SELECT * FROM t"))
+            .await
+            .unwrap();
+        handler
+            .on_bind(&mut client, bind(Some("p"), Some("s")))
+            .await
+            .unwrap();
+
+        handler._on_execute(&mut client, execute(1)).await.unwrap();
+        assert_eq!(client.sent()[2..], ["DataRow", "PortalSuspended"]);
+
+        handler._on_execute(&mut client, execute(0)).await.unwrap();
+        assert_eq!(client.sent()[4..], ["DataRow", "CommandComplete"]);
+
+        assert!(matches!(
+            handler._on_execute(&mut client, execute(0)).await,
+            Err(PgWireError::PortalAlreadyCompleted(_))
+        ));
+        assert_eq!(handler.queries(), ["SELECT * FROM t"]);
+        assert_eq!(client.sent().len(), 6);
     }
 }

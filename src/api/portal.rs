@@ -38,6 +38,8 @@ pub enum PortalExecutionState {
     Initial,
     // tag and data stream
     Suspended(QueryResponse),
+    /// The portal has run to completion. `fetch()` yields no more rows, and
+    /// the extended query protocol rejects executing it again.
     Finished,
 }
 
@@ -191,6 +193,16 @@ impl<S: Clone> Portal<S> {
     pub async fn start(&self, response: QueryResponse) {
         let mut state = self.state.lock().await;
         *state = PortalExecutionState::Suspended(response);
+    }
+
+    /// Mark the portal as finished without a row stream.
+    ///
+    /// Called after executing a statement that returns no rows, such as a
+    /// `Response::Execution` command tag. The portal can still be described and
+    /// closed, but executing it again fails with
+    /// [`PgWireError::PortalAlreadyCompleted`], like PostgreSQL.
+    pub async fn finish(&self) {
+        *self.state.lock().await = PortalExecutionState::Finished;
     }
 
     /// Fetch up to `max_rows` from a portal's suspended state.
