@@ -41,13 +41,6 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Server: refuse a frontend frame larger than a password message as soon as
-  its header arrives while authentication is in progress, instead of decoding
-  every message type at its own limit. Previously a client that had not
-  authenticated could declare a `Query`, `Parse`, `Bind` or `CopyData` frame
-  of up to 1 GiB and make the server buffer it until the 60 second startup
-  timeout, on every connection, with no credentials.
-  [GHSA-8rj9-9hhv-8qxc]
 - The `COPY n` command tag of COPY OUT and COPY BOTH no longer counts the
   header line as a row. Call `CopyResponse::with_header(true)` when the stream
   starts with a header line, as in text or CSV `COPY ... TO STDOUT WITH
@@ -78,6 +71,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   whatever OAuth client the token was minted for, so a token for the same user
   issued to another client of the same identity provider could be used to log
   in. Validators created without `with_audience` now reject every token.
+- Server: refuse a frontend frame larger than a password message as soon as
+  its header arrives while authentication is in progress, instead of decoding
+  every message type at its own limit. Previously a client that had not
+  authenticated could declare a `Query`, `Parse`, `Bind` or `CopyData` frame
+  of up to 1 GiB and make the server buffer it until the 60 second startup
+  timeout, on every connection, with no credentials.
+  [GHSA-8rj9-9hhv-8qxc]
 
 ## [0.44.0] - 2026-12-20
 
