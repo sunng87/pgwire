@@ -2,8 +2,9 @@
 //!
 //! * COPY BOTH exchanges data in both directions and allows either side to
 //!   finish first without closing the other direction,
-//! * binary COPY OUT adds a trailer automatically, unless the stream opts out
-//!   with `CopyResponse::without_binary_trailer()`; COPY BOTH never adds one,
+//! * binary COPY OUT and COPY BOTH forward stream-supplied framing without
+//!   appending a PGCOPY trailer,
+//! * explicit row counts override output message counts, including headers,
 //! * the header line of `COPY ... WITH (HEADER)` is sent as its own message
 //!   but is not counted in the `COPY n` tag,
 //! * an extended-protocol COPY FROM STDIN is terminated by the client's
@@ -55,16 +56,27 @@ fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
     if query == "COPY OUT BINARY" {
         return Response::CopyOut(CopyResponse::new(1, 1, stream::empty()));
     }
-    if query == "COPY OUT PGCOPY" {
-        let output = vec![Ok(CopyData::new(b"PGCOPYROW".as_slice().into()))];
-        return Response::CopyOut(CopyResponse::new(1, 1, stream::iter(output)));
+    if matches!(query, "COPY OUT PGCOPY" | "COPY OUT PGCOPY EMPTY") {
+        let mut first = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+        let empty = query.ends_with("EMPTY");
+        if !empty {
+            first.extend_from_slice(b"\0\x01\xff\xff\xff\xff"); // one NULL column
+        }
+        let output = stream::iter([
+            Ok(CopyData::new(first.into())),
+            Ok(CopyData::new(b"\xff\xff".as_slice().into())),
+        ]);
+        return Response::CopyOut(
+            CopyResponse::new(1, 1, output).with_row_count(usize::from(!empty)),
+        );
     }
     if query == "COPY OUT RAW BINARY" {
-        // A binary stream that is not PGCOPY, e.g. Arrow IPC.
-        let output = vec![Ok(CopyData::new(b"arrow-ipc".as_slice().into()))];
-        return Response::CopyOut(
-            CopyResponse::new(1, 1, stream::iter(output)).without_binary_trailer(),
-        );
+        // Even a payload identical to a PGCOPY trailer can be ordinary data.
+        let output = stream::iter([
+            Ok(CopyData::new(b"arrow-ipc".as_slice().into())),
+            Ok(CopyData::new(b"\xff\xff".as_slice().into())),
+        ]);
+        return Response::CopyOut(CopyResponse::new(1, 1, output));
     }
     if matches!(query, "COPY OUT CSV HEADER" | "COPY OUT CSV HEADER EMPTY") {
         // Like PostgreSQL's `COPY ... TO STDOUT WITH (FORMAT csv, HEADER)`,
@@ -74,6 +86,27 @@ fn copy_response(client: &impl ClientInfo, query: &str) -> Response {
             output.push(Ok(CopyData::new(b"1\n".as_slice().into())));
         }
         return Response::CopyOut(CopyResponse::new(0, 1, stream::iter(output)).with_header(true));
+    }
+    if matches!(query, "COPY OUT BATCH" | "COPY BOTH BATCH") {
+        // A custom binary format with a standalone header and one batch of three rows.
+        let output = stream::iter([
+            Ok(CopyData::new(b"schema".as_slice().into())),
+            Ok(CopyData::new(b"\x01\x02\x03".as_slice().into())),
+        ]);
+        if query == "COPY OUT BATCH" {
+            return Response::CopyOut(
+                CopyResponse::new(1, 1, output)
+                    .with_header(true)
+                    .with_row_count(3),
+            );
+        }
+        let (tx, rx) = unbounded();
+        client.session_extensions().insert(tx);
+        return Response::CopyBoth(
+            CopyResponse::new(1, 1, output.chain(rx))
+                .with_row_count(3)
+                .with_header(true),
+        );
     }
     if query == "COPY BOTH HEADER" {
         let (tx, rx) = unbounded();
@@ -586,7 +619,7 @@ async fn copy_both_detects_disconnect_after_copy_done_with_idle_output() {
 }
 
 #[tokio::test]
-async fn binary_trailer_is_only_added_to_copy_out() {
+async fn binary_copy_both_and_empty_copy_out_do_not_append_data() {
     let (port, _) = spawn_server().await;
     let mut client = RawClient::connect(port).await;
     client.expect_ready_for_query().await;
@@ -602,15 +635,13 @@ async fn binary_trailer_is_only_added_to_copy_out() {
 
     client.query("COPY OUT BINARY").await;
     assert_eq!(client.next_message().await.0, b'H');
-    // Even an empty binary COPY OUT stream gets a trailer, not counted as a row.
-    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
     assert_eq!(client.next_message().await.0, b'c');
     assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');
 }
 
 #[tokio::test]
-async fn copy_out_binary_trailer_is_default_and_opt_out() {
+async fn binary_copy_out_forwards_only_the_supplied_frames() {
     let (port, _) = spawn_server().await;
     let mut client = RawClient::connect(port).await;
     client.expect_ready_for_query().await;
@@ -618,23 +649,54 @@ async fn copy_out_binary_trailer_is_default_and_opt_out() {
     // CopyOutResponse for binary format with one binary column: format=1.
     let binary_header = vec![1u8, 0, 1, 0, 1];
 
-    // Default: the PGCOPY trailer follows the stream's frames.
+    // The producer supplies exactly one trailer, which is not a row.
     client.query("COPY OUT PGCOPY").await;
     assert_eq!(client.next_message().await, (b'H', binary_header.clone()));
-    assert_eq!(client.next_message().await, (b'd', b"PGCOPYROW".to_vec()));
+    let (kind, first) = client.next_message().await;
+    assert_eq!(kind, b'd');
+    assert_eq!(&first[19..], b"\0\x01\xff\xff\xff\xff");
     assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
     assert_eq!(client.next_message().await.0, b'c');
     assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');
 
-    // Opt-out: the stream's frames go out unchanged and CopyDone follows the
-    // last one, so no trailer corrupts a raw binary payload.
+    client.query("COPY OUT PGCOPY EMPTY").await;
+    assert_eq!(client.next_message().await, (b'H', binary_header.clone()));
+    assert_eq!(client.next_message().await, (b'd', first[..19].to_vec()));
+    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
+    assert_eq!(client.next_message().await.0, b'c');
+    assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await.0, b'Z');
+
+    // No opt-out and no payload sniffing: both messages count as rows.
     client.query("COPY OUT RAW BINARY").await;
     assert_eq!(client.next_message().await, (b'H', binary_header));
     assert_eq!(client.next_message().await, (b'd', b"arrow-ipc".to_vec()));
+    assert_eq!(client.next_message().await, (b'd', vec![0xff, 0xff]));
     assert_eq!(client.next_message().await.0, b'c');
-    assert_eq!(client.next_message().await, (b'C', b"COPY 1\0".to_vec()));
+    assert_eq!(client.next_message().await, (b'C', b"COPY 2\0".to_vec()));
     assert_eq!(client.next_message().await.0, b'Z');
+}
+
+#[tokio::test]
+async fn explicit_copy_row_count_overrides_message_and_header_counts() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+
+    for (query, response) in [("COPY OUT BATCH", b'H'), ("COPY BOTH BATCH", b'W')] {
+        client.query(query).await;
+        assert_eq!(client.next_message().await.0, response);
+        assert_eq!(client.next_message().await, (b'd', b"schema".to_vec()));
+        assert_eq!(client.next_message().await, (b'd', vec![1, 2, 3]));
+        if response == b'W' {
+            client.copy_data(b"close output").await;
+            client.copy_done().await;
+        }
+        assert_eq!(client.next_message().await.0, b'c');
+        assert_eq!(client.next_message().await, (b'C', b"COPY 3\0".to_vec()));
+        assert_eq!(client.next_message().await.0, b'Z');
+    }
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, BytesMut};
 use futures::Stream;
 use postgres_types::{IsNull, Oid, ToSql, Type};
 
@@ -662,7 +662,8 @@ impl CopyEncoder {
 
     /// Take the current row as a CopyData message.
     ///
-    /// For binary format: first call includes PGCOPY header.
+    /// For binary format, the first call includes the PGCOPY header. The caller
+    /// must end the stream with the PGCOPY field count of -1 (big-endian i16).
     /// For text/CSV format: each call returns one row with a trailing newline.
     pub fn take_copy(&mut self) -> CopyData {
         match &self.format {
@@ -689,12 +690,6 @@ impl CopyEncoder {
 
         self.col_index = 0;
         CopyData::new(self.buffer.split().freeze())
-    }
-
-    /// Return the PGCOPY binary trailer (a field count of -1).
-    /// The server sends this automatically for binary COPY OUT.
-    pub fn finish_copy_binary() -> CopyData {
-        CopyData::new(Bytes::from_static(&[0xFF, 0xFF]))
     }
 
     /// Write PGCOPY binary header.
@@ -781,16 +776,27 @@ impl DescribeResponse for DescribePortalResponse {
     }
 }
 
+/// How to derive the `COPY n` tag from a completed output stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CopyRowCount {
+    header: bool,
+    explicit: Option<usize>,
+}
+
+impl CopyRowCount {
+    pub(crate) fn resolve(self, messages: usize) -> usize {
+        self.explicit
+            .unwrap_or_else(|| messages.saturating_sub(usize::from(self.header)))
+    }
+}
+
 /// Response for copy operations
 #[non_exhaustive]
 pub struct CopyResponse {
     pub format: i8,
     pub columns: usize,
     pub data_stream: SendableCopyDataStream,
-    /// The stream starts with a header line, which is sent but not counted as a row.
-    pub(crate) header: bool,
-    /// The server appends the PGCOPY trailer to binary COPY OUT.
-    pub(crate) binary_trailer: bool,
+    pub(crate) row_count: CopyRowCount,
 }
 
 impl std::fmt::Debug for CopyResponse {
@@ -798,18 +804,18 @@ impl std::fmt::Debug for CopyResponse {
         f.debug_struct("CopyResponse")
             .field("format", &self.format)
             .field("columns", &self.columns)
-            .field("header", &self.header)
-            .field("binary_trailer", &self.binary_trailer)
+            .field("header", &self.row_count.header)
+            .field("row_count", &self.row_count.explicit)
             .finish()
     }
 }
 
 impl CopyResponse {
-    /// Create a copy response. The server appends the PGCOPY trailer for binary
-    /// COPY OUT only. COPY BOTH forwards the stream's payloads unchanged.
-    ///
-    /// Call [`CopyResponse::without_binary_trailer`] when a binary stream is not
-    /// PGCOPY, such as Arrow IPC.
+    /// Create a copy response. The wire format (0 for text, 1 for binary) does
+    /// not select an encoder. The output stream must supply all format-specific
+    /// framing, including the final field count of -1 for native binary COPY.
+    /// Use [`Self::with_row_count`] when the number of output messages differs
+    /// from the number of rows, for example when sending a separate end marker.
     pub fn new<S>(format: i8, columns: usize, data_stream: S) -> CopyResponse
     where
         S: Stream<Item = PgWireResult<CopyData>> + Send + Sync + 'static,
@@ -818,8 +824,7 @@ impl CopyResponse {
             format,
             columns,
             data_stream: Box::pin(data_stream),
-            header: false,
-            binary_trailer: true,
+            row_count: CopyRowCount::default(),
         }
     }
 
@@ -839,17 +844,21 @@ impl CopyResponse {
     /// The header is forwarded to the client as its own `CopyData` message,
     /// like PostgreSQL does, but it is not counted as a row in the `COPY n`
     /// command tag. A header followed by no rows reports `COPY 0`.
+    /// This only affects the inferred count, not [`Self::with_row_count`].
     pub fn with_header(mut self, header: bool) -> CopyResponse {
-        self.header = header;
+        self.row_count.header = header;
         self
     }
 
-    /// Do not append the PGCOPY trailer to a binary COPY OUT stream.
+    /// Set the number of logical rows reported in the `COPY n` command tag
+    /// for COPY OUT or COPY BOTH. This does not change the output stream.
     ///
-    /// The stream's `CopyData` payloads are then forwarded exactly as produced,
-    /// for binary formats that are not PGCOPY, such as Arrow IPC.
-    pub fn without_binary_trailer(mut self) -> CopyResponse {
-        self.binary_trailer = false;
+    /// By default, each `CopyData` message sent counts as one row, except for
+    /// a header declared with [`Self::with_header`]. An explicit count takes
+    /// precedence, including zero. Use it for streams with separate framing
+    /// messages or custom formats that batch multiple rows together.
+    pub fn with_row_count(mut self, count: usize) -> CopyResponse {
+        self.row_count.explicit = Some(count);
         self
     }
 }
@@ -1009,15 +1018,6 @@ mod test {
 
         // Check field value (42 in network byte order)
         assert_eq!(&data[25..29], &[0x00, 0x00, 0x00, 0x2A]);
-    }
-
-    #[test]
-    fn test_copy_binary_trailer() {
-        let copy_data = CopyEncoder::finish_copy_binary();
-        let data = copy_data.data.as_ref();
-
-        // Trailer is -1 as i16 (0xFFFF in network byte order)
-        assert_eq!(data, &[0xFF, 0xFF]);
     }
 
     #[test]
