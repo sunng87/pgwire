@@ -118,11 +118,16 @@ where
     Ok(())
 }
 
-/// Send the COPY BOTH header and return the stream for [`CopyBothState`].
+/// Send the COPY BOTH header and return the exchange state, preserving the
+/// response's output stream and row-count settings.
+///
+/// Pass `true` for `extended` when handling an extended query. Install the
+/// returned state as [`PgWireConnectionState::CopyBothInProgress`].
 pub async fn send_copy_both_response<C>(
     client: &mut C,
     resp: CopyResponse,
-) -> PgWireResult<SendableCopyDataStream>
+    extended: bool,
+) -> PgWireResult<CopyBothState>
 where
     C: Sink<PgWireBackendMessage> + Unpin,
     C::Error: Debug,
@@ -132,7 +137,10 @@ where
     client
         .send(PgWireBackendMessage::CopyBothResponse(header))
         .await?;
-    Ok(resp.data_stream)
+    Ok(CopyBothState {
+        row_count: resp.row_count,
+        ..CopyBothState::new(resp.data_stream, extended)
+    })
 }
 
 // Yield to the input side after a burst of small frames or one write buffer.
@@ -169,7 +177,9 @@ impl Debug for CopyBothState {
 }
 
 impl CopyBothState {
-    /// Start an exchange with both directions open. `extended` indicates the extended query protocol.
+    /// Start an exchange with default row counting and both directions open.
+    /// `extended` indicates the extended query protocol. For a [`CopyResponse`],
+    /// use [`send_copy_both_response`] to preserve its row-count settings.
     pub fn new(output: SendableCopyDataStream, extended: bool) -> Self {
         Self {
             output: Some(output),
@@ -178,11 +188,6 @@ impl CopyBothState {
             row_count: CopyRowCount::default(),
             messages: 0,
         }
-    }
-
-    pub(crate) fn with_row_count(mut self, row_count: CopyRowCount) -> Self {
-        self.row_count = row_count;
-        self
     }
 
     fn rows(&self) -> usize {
@@ -367,21 +372,35 @@ mod tests {
         assert!(copy.poll_output(&mut cx).is_pending());
     }
 
-    #[test]
-    fn copy_both_header_line_is_not_counted_as_a_row() {
-        let output = stream::iter([
-            Ok(CopyData::new(bytes::Bytes::from_static(b"value\n"))),
-            Ok(CopyData::new(bytes::Bytes::from_static(b"1\n"))),
-        ]);
-        let response = CopyResponse::new(0, 1, output).with_header(true);
-        let mut copy =
-            CopyBothState::new(response.data_stream, false).with_row_count(response.row_count);
-        let mut cx = Context::from_waker(noop_waker_ref());
-        let Poll::Ready(CopyEvent::Out { batch, done }) = copy.poll_output(&mut cx) else {
-            panic!("expected a ready batch");
-        };
-        assert_eq!(batch.len(), 2);
-        assert!(done);
-        assert_eq!(copy.rows(), 1);
+    #[tokio::test]
+    async fn send_copy_both_response_preserves_row_count_and_protocol() {
+        use crate::api::auth::test_util::TestClient;
+
+        for (extended, explicit, expected) in [(false, None, 1), (true, Some(3), 3)] {
+            let mut client = TestClient::new(None);
+            let output = stream::iter([
+                Ok(CopyData::new(bytes::Bytes::from_static(b"value\n"))),
+                Ok(CopyData::new(bytes::Bytes::from_static(b"1\n"))),
+            ]);
+            let mut response = CopyResponse::new(0, 1, output).with_header(true);
+            if let Some(count) = explicit {
+                response = response.with_row_count(count);
+            }
+            let mut copy = send_copy_both_response(&mut client, response, extended)
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.sent.as_slice(),
+                [PgWireBackendMessage::CopyBothResponse(_)]
+            ));
+            assert_eq!(copy.extended, extended);
+            let mut cx = Context::from_waker(noop_waker_ref());
+            let Poll::Ready(CopyEvent::Out { batch, done }) = copy.poll_output(&mut cx) else {
+                panic!("expected a ready batch");
+            };
+            assert_eq!(batch.len(), 2);
+            assert!(done);
+            assert_eq!(copy.rows(), expected);
+        }
     }
 }

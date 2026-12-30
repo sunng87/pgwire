@@ -21,6 +21,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Breaking: `send_copy_both_response(client, response, extended)` now takes
+  the query protocol flag and returns a `CopyBothState` that preserves the
+  response's header and row count settings. Pass `false` for simple queries
+  or `true` for extended queries, then install the returned state with
+  `PgWireConnectionState::CopyBothInProgress`.
 - Breaking: binary COPY OUT no longer appends a PGCOPY trailer. Native binary
   streams must supply the final `0xffff` field count themselves. If sent as a
   separate `CopyData` message, use `CopyResponse::with_row_count(n)` with the
