@@ -96,14 +96,23 @@ impl DateStyle {
     /// This function will ignore invalid config and fallback to default.
     /// It is possible the config only provides style without custom order.
     pub fn new(config: &str) -> Self {
-        let (style, order) = config
-            .split_once(", ")
-            .map(|(style, order)| (style, Some(order)))
-            .unwrap_or((config, None));
-        DateStyle {
-            order: order.map(|order| DateStyleOrder::try_from(order).unwrap_or_default()),
-            style: DateStyleDisplayStyle::try_from(style).unwrap_or_default(),
+        // PostgreSQL accepts the style and order in either sequence,
+        // separated by a comma and/or whitespace: `SQL, DMY`, `SQL,DMY`
+        // and `DMY, SQL` are all the same setting. Splitting only on
+        // `", "` silently fell back to ISO for the other spellings.
+        let mut style = DateStyleDisplayStyle::default();
+        let mut order = None;
+        for token in config.split(|c: char| c == ',' || c.is_whitespace()) {
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = DateStyleDisplayStyle::try_from(token) {
+                style = parsed;
+            } else if let Ok(parsed) = DateStyleOrder::try_from(token) {
+                order = Some(parsed);
+            }
         }
+        DateStyle { style, order }
     }
 
     /// Get datetime format str for current style
@@ -265,6 +274,20 @@ mod tests {
         let date_style = DateStyle::new("SQL, DMY");
         assert!(matches!(date_style.style, DateStyleDisplayStyle::SQL));
         assert!(matches!(date_style.order.unwrap(), DateStyleOrder::DMY));
+
+        // PostgreSQL also accepts these spellings of the same setting.
+        for config in ["SQL,DMY", "DMY, SQL", "SQL DMY", " sql , dmy "] {
+            let date_style = DateStyle::new(config);
+            assert!(
+                matches!(date_style.style, DateStyleDisplayStyle::SQL),
+                "{config}"
+            );
+            assert!(
+                matches!(date_style.order, Some(DateStyleOrder::DMY)),
+                "{config}"
+            );
+            assert_eq!("%d/%m/%Y", date_style.date_format_str(), "{config}");
+        }
 
         let date_style = DateStyle::new("invalid");
         assert!(matches!(date_style.style, DateStyleDisplayStyle::ISO));
