@@ -305,10 +305,10 @@ fn rewrite_year_format(fmt: &str, year: i32) -> Cow<'_, str> {
     }
 }
 
-/// Write formatted date and time text into `out`, quoted like any other text
-/// when it is an array element with a space, e.g. `{"0044-03-15 BC"}`.
-#[cfg(feature = "pg-type-chrono")]
-fn write_date_time_text(
+/// Write formatted date, time or interval text into `out`, quoted like any
+/// other text when it is an array element with a space, e.g.
+/// `{"0044-03-15 BC"}` or `{"1 day"}`.
+pub(crate) fn write_date_time_text(
     text: impl fmt::Display,
     ty: &Type,
     out: &mut BytesMut,
@@ -592,30 +592,19 @@ impl<T: ToSqlText, const N: usize> ToSqlText for [T; N] {
 impl ToSqlText for Interval {
     fn to_sql_text(
         &self,
-        _ty: &Type,
+        ty: &Type,
         out: &mut BytesMut,
         format_options: &FormatOptions,
     ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
         let interval_style =
             IntervalStyle::try_from(format_options.interval_style.as_str()).map_err(Box::new)?;
-        match interval_style {
-            IntervalStyle::Postgres => {
-                out.put_slice(self.to_postgres().as_bytes());
-                Ok(IsNull::No)
-            }
-            IntervalStyle::PostgresVerbose => {
-                out.put_slice(self.to_postgres_verbose().as_bytes());
-                Ok(IsNull::No)
-            }
-            IntervalStyle::ISO8601 => {
-                out.put_slice(self.to_iso_8601().as_bytes());
-                Ok(IsNull::No)
-            }
-            IntervalStyle::SQLStandard => {
-                out.put_slice(self.to_sql().as_bytes());
-                Ok(IsNull::No)
-            }
-        }
+        let text = match interval_style {
+            IntervalStyle::Postgres => self.to_postgres(),
+            IntervalStyle::PostgresVerbose => self.to_postgres_verbose(),
+            IntervalStyle::ISO8601 => self.to_iso_8601(),
+            IntervalStyle::SQLStandard => self.to_sql(),
+        };
+        write_date_time_text(text, ty, out, format_options)
     }
 }
 
@@ -866,6 +855,81 @@ mod test {
                 String::from_utf8_lossy(&buf)
             );
         }
+    }
+
+    #[test]
+    fn test_interval_array_quoting() {
+        use crate::types::FromSqlText;
+
+        fn encode(value: &impl ToSqlText, ty: &Type, interval_style: &str) -> String {
+            let format_options = FormatOptions {
+                interval_style: interval_style.to_string(),
+                ..Default::default()
+            };
+            let mut buf = BytesMut::new();
+            value.to_sql_text(ty, &mut buf, &format_options).unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // interval, timestamp and timestamptz, as PostgreSQL writes them
+        let intervals = [
+            Interval::new(1, 2, 50 * 60 * 1_000_000),
+            Interval::new(0, 0, 0),
+            Interval::new(0, 1, 0),
+            Interval::new(0, 0, 1_000_000),
+        ];
+        let cases = [
+            (
+                "postgres",
+                "1 day",
+                r#"{"1 mon 2 days 00:50:00",00:00:00,"1 day",00:00:01}"#,
+            ),
+            (
+                "postgres_verbose",
+                "@ 1 day",
+                r#"{"@ 1 mon 2 days 50 mins","@ 0","@ 1 day","@ 1 sec"}"#,
+            ),
+            ("iso_8601", "P1D", "{P1M2DT50M,PT0S,P1D,PT1S}"),
+            (
+                "sql_standard",
+                "1 0:00:00",
+                r#"{"+0-1 +2 +0:50:00",0,"1 0:00:00",0:00:01}"#,
+            ),
+        ];
+        for (style, scalar, expected) in cases {
+            assert_eq!(
+                encode(&intervals.to_vec(), &Type::INTERVAL_ARRAY, style),
+                expected,
+                "{style}"
+            );
+            // scalars are not affected
+            assert_eq!(
+                encode(&intervals[2], &Type::INTERVAL, style),
+                scalar,
+                "{style}"
+            );
+        }
+
+        // quoted elements round trip through the decoder
+        let text = encode(&intervals.to_vec(), &Type::INTERVAL_ARRAY, "postgres");
+        let decoded = Vec::<Option<Interval>>::from_sql_text(
+            &Type::INTERVAL_ARRAY,
+            text.as_bytes(),
+            &FormatOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(decoded, intervals.map(Some));
+
+        // chrono::Duration delegates to Interval
+        #[cfg(feature = "pg-type-chrono")]
+        assert_eq!(
+            encode(
+                &vec![Duration::try_days(1).unwrap()],
+                &Type::INTERVAL_ARRAY,
+                "postgres"
+            ),
+            r#"{"1 day"}"#
+        );
     }
 
     #[test]

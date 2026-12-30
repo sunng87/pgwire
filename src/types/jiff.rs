@@ -9,7 +9,10 @@ use jiff::{
 };
 use postgres_types::{IsNull, Type, WrongType};
 
-use super::{FromSqlText, ToSqlText, format::FormatOptions, format::date_style::DateStyle};
+use super::{
+    FromSqlText, ToSqlText, format::FormatOptions, format::date_style::DateStyle,
+    to_sql_text::write_date_time_text,
+};
 
 // PostgreSQL has microsecond precision. Use the same text precision as Chrono.
 const TIME_FORMAT: &str = "%H:%M:%S%.6f";
@@ -38,8 +41,7 @@ macro_rules! impl_jiff_text {
                     return Err(Box::new(WrongType::new::<Self>(ty.clone())));
                 }
                 let format: fn(&Self, &FormatOptions) -> Result<String, jiff::Error> = $format;
-                out.extend_from_slice(format(self, options)?.as_bytes());
-                Ok(IsNull::No)
+                write_date_time_text(format(self, options)?, ty, out, options)
             }
         }
     };
@@ -149,6 +151,45 @@ mod tests {
                 &options,
             );
         }
+    }
+
+    #[test]
+    fn quotes_array_elements_with_a_space() {
+        fn encode(value: &impl ToSqlText, ty: &Type) -> String {
+            let mut out = BytesMut::new();
+            value
+                .to_sql_text(ty, &mut out, &FormatOptions::default())
+                .unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let date: Date = "2023-12-25".parse().unwrap();
+        let time: Time = "12:00:00".parse().unwrap();
+        let datetime: DateTime = "2023-12-25 12:00:00".parse().unwrap();
+        let timestamp: Timestamp = "2023-12-25 12:00:00Z".parse().unwrap();
+
+        // date, time, timestamp and timestamptz, as PostgreSQL writes them
+        // apart from the fraction digits
+        assert_eq!(encode(&vec![date], &Type::DATE_ARRAY), "{2023-12-25}");
+        assert_eq!(encode(&vec![time], &Type::TIME_ARRAY), "{12:00:00.000000}");
+        assert_eq!(
+            encode(&vec![datetime], &Type::TIMESTAMP_ARRAY),
+            r#"{"2023-12-25 12:00:00.000000"}"#
+        );
+        assert_eq!(
+            encode(&vec![timestamp], &Type::TIMESTAMPTZ_ARRAY),
+            r#"{"2023-12-25 12:00:00.000000+00"}"#
+        );
+
+        // scalars are not affected
+        assert_eq!(
+            encode(&datetime, &Type::TIMESTAMP),
+            "2023-12-25 12:00:00.000000"
+        );
+        assert_eq!(
+            encode(&timestamp, &Type::TIMESTAMPTZ),
+            "2023-12-25 12:00:00.000000+00"
+        );
     }
 
     #[test]
