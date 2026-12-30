@@ -97,6 +97,7 @@ impl SimpleQueryHandler for DummyProcessor {
                 (Some(2), None),
             ];
 
+            let row_count = data.len();
             // One CopyData per row. The encoder moves into the stream so the
             // stream can be polled from another task.
             let rows = move |mut encoder: CopyEncoder| {
@@ -120,8 +121,13 @@ impl SimpleQueryHandler for DummyProcessor {
                 )
             } else {
                 let encoder = CopyEncoder::new_binary(schema.clone());
-                // pgwire appends the binary trailer after the last row.
-                Response::CopyOut(CopyResponse::new(1, schema.len(), rows(encoder)))
+                // Native binary COPY ends with a field count of -1. Send it
+                // separately from the rows and exclude it from the COPY tag.
+                let trailer = stream::iter([Ok(CopyData::new(b"\xff\xff".as_slice().into()))]);
+                Response::CopyOut(
+                    CopyResponse::new(1, schema.len(), rows(encoder).chain(trailer))
+                        .with_row_count(row_count),
+                )
             };
             Ok(vec![response])
         } else {

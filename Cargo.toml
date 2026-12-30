@@ -1,6 +1,6 @@
 [package]
 name = "pgwire"
-version = "0.44.0"
+version = "0.45.0"
 edition = "2024"
 authors = ["Ning Sun <sunng@pm.me>"]
 license = "MIT/Apache-2.0"
@@ -224,6 +224,10 @@ required-features = ["server-api-aws-lc-rs"]
 [[example]]
 name = "client"
 required-features = ["client-api"]
+
+[[test]]
+name = "auth_frame_limit_test"
+required-features = ["server-api"]
 
 [[test]]
 name = "copy_in_test"

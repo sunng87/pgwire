@@ -87,6 +87,10 @@ pub struct DecodeContext {
     #[new(value = "false")]
     /// Whether the backend is waiting to send a GSS encryption response.
     pub awaiting_backend_gss_response: bool,
+    #[new(value = "false")]
+    /// Whether authentication is in progress. While set, frontend frames
+    /// larger than a password message are refused on their header.
+    pub authentication_in_progress: bool,
 }
 
 impl Default for DecodeContext {
@@ -97,6 +101,7 @@ impl Default for DecodeContext {
             awaiting_frontend_startup: true,
             awaiting_backend_ssl_response: false,
             awaiting_backend_gss_response: false,
+            authentication_in_progress: false,
         }
     }
 }
@@ -315,6 +320,16 @@ impl PgWireFrontendMessage {
             }
         } else if buf.remaining() > 1 {
             let first_byte = buf[0];
+
+            // Refuse on the header alone, before the body is buffered
+            if ctx.authentication_in_progress {
+                let max_len = startup::PasswordMessageFamily::max_message_length();
+                if let Some(len) = codec::get_length(buf, 1)
+                    && len > max_len
+                {
+                    return Err(PgWireError::MessageTooLarge(max_len, len));
+                }
+            }
 
             match first_byte {
                 // Password, SASLInitialResponse, SASLResponse can only be
@@ -1119,5 +1134,55 @@ mod test {
             FieldDescription::new("name".to_owned(), 0, 0, 25, -1, -1, 0),
         ]);
         roundtrip!(row, RowDescription, &ctx);
+    }
+
+    #[test]
+    fn test_frontend_frame_limit_while_authenticating() {
+        use crate::error::PgWireError;
+
+        let max_len = PasswordMessageFamily::max_message_length();
+        let mut ctx = DecodeContext::new(ProtocolVersion::PROTOCOL3_0);
+        ctx.awaiting_frontend_ssl = false;
+        ctx.awaiting_frontend_startup = false;
+        ctx.authentication_in_progress = true;
+
+        let mut buf = BytesMut::new();
+        buf.put_u8(MESSAGE_TYPE_BYTE_QUERY);
+        buf.put_i32((max_len + 1) as i32);
+        assert!(matches!(
+            super::PgWireFrontendMessage::decode(&mut buf, &ctx),
+            Err(PgWireError::MessageTooLarge(max, len)) if max == max_len && len == max_len + 1
+        ));
+        assert_eq!(buf.remaining(), 5);
+
+        let query = Query::new("a".repeat(max_len - 5));
+        assert_eq!(query.message_length(), max_len);
+        let mut buf = BytesMut::new();
+        query.encode(&mut buf).unwrap();
+        assert!(matches!(
+            super::PgWireFrontendMessage::decode(&mut buf, &ctx).unwrap(),
+            Some(super::PgWireFrontendMessage::Query(decoded)) if decoded == query
+        ));
+        assert_eq!(buf.remaining(), 0);
+
+        let mut buf = BytesMut::new();
+        Password::new("a".repeat(max_len - 5))
+            .encode(&mut buf)
+            .unwrap();
+        assert!(matches!(
+            super::PgWireFrontendMessage::decode(&mut buf, &ctx).unwrap(),
+            Some(super::PgWireFrontendMessage::PasswordMessageFamily(_))
+        ));
+
+        // Once authentication is done, the same header is merely incomplete
+        ctx.authentication_in_progress = false;
+        let mut buf = BytesMut::new();
+        buf.put_u8(MESSAGE_TYPE_BYTE_QUERY);
+        buf.put_i32((max_len + 1) as i32);
+        assert!(
+            super::PgWireFrontendMessage::decode(&mut buf, &ctx)
+                .unwrap()
+                .is_none()
+        );
     }
 }

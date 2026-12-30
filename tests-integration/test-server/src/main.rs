@@ -188,6 +188,7 @@ impl SimpleQueryHandler for DummyDatabase {
                 ),
                 (Some(2), None, None, None, None),
             ];
+            let row_count = data.len();
             let mut encoder = CopyEncoder::new_binary(schema.clone());
             let copy_stream = stream::iter(data).map(move |r| {
                 encoder.encode_field(&r.0)?;
@@ -199,11 +200,11 @@ impl SimpleQueryHandler for DummyDatabase {
                 Ok(encoder.take_copy())
             });
 
-            Ok(vec![Response::CopyOut(CopyResponse::new(
-                1,
-                schema.len(),
-                copy_stream,
-            ))])
+            let trailer = stream::iter([Ok(CopyData::new(b"\xff\xff".as_slice().into()))]);
+            Ok(vec![Response::CopyOut(
+                CopyResponse::new(1, schema.len(), copy_stream.chain(trailer))
+                    .with_row_count(row_count),
+            )])
         } else {
             Ok(vec![Response::Execution(Tag::new("OK").with_rows(1))])
         }

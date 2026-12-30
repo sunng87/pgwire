@@ -5,19 +5,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - ReleaseDate
+## [0.45.0] - 2026-12-30
 
 ### Added
 
+- `CopyResponse::with_row_count(n)` sets the logical row count reported in
+  `COPY n` for COPY OUT and COPY BOTH, overriding message counting and
+  `with_header()` without changing the stream.
 - `SimpleOidcValidator::with_audience`, which sets the audience (`aud` claim)
   tokens must be issued for.
 - `FromStr` for the format option types `ByteaOutput`, `DateStyleOrder`,
   `DateStyleDisplayStyle`, `IntervalStyle` and `ExtraFloatDigits`, so values
   can be parsed with `"hex".parse::<ByteaOutput>()`. The existing
   `TryFrom<&str>` impls are kept and delegate to it.
+- `DecodeContext::authentication_in_progress`, which limits frontend frames to
+  the size of a password message while set. The server sets it from the
+  `AuthenticationInProgress` connection state.
 
 ### Changed
 
+- Breaking: `send_copy_both_response(client, response, extended)` now takes
+  the query protocol flag and returns a `CopyBothState` that preserves the
+  response's header and row count settings. Pass `false` for simple queries
+  or `true` for extended queries, then install the returned state with
+  `PgWireConnectionState::CopyBothInProgress`.
+- Breaking: binary COPY OUT no longer appends a PGCOPY trailer. Native binary
+  streams must supply the final `0xffff` field count themselves. If sent as a
+  separate `CopyData` message, use `CopyResponse::with_row_count(n)` with the
+  number of data rows. Other binary formats need no opt-out. Removed
+  `CopyEncoder::finish_copy_binary()` and `CopyResponse::without_binary_trailer()`.
 - Breaking: text format `f32`/`f64` infinities are now `Infinity` /
   `-Infinity`, as
   PostgreSQL sends them, instead of `inf` / `-inf`. `FromSqlText` already
@@ -55,6 +71,13 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   whatever OAuth client the token was minted for, so a token for the same user
   issued to another client of the same identity provider could be used to log
   in. Validators created without `with_audience` now reject every token.
+- Server: refuse a frontend frame larger than a password message as soon as
+  its header arrives while authentication is in progress, instead of decoding
+  every message type at its own limit. Previously a client that had not
+  authenticated could declare a `Query`, `Parse`, `Bind` or `CopyData` frame
+  of up to 1 GiB and make the server buffer it until the 60 second startup
+  timeout, on every connection, with no credentials.
+  [GHSA-8rj9-9hhv-8qxc]
 
 ## [0.44.0] - 2026-12-20
 

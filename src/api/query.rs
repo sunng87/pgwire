@@ -161,11 +161,8 @@ pub trait SimpleQueryHandler: Send + Sync {
                                 "COPY BOTH must be the final query response".to_owned(),
                             ))));
                         }
-                        let header = result.header;
-                        let output = copy::send_copy_both_response(client, result).await?;
-                        client.set_state(PgWireConnectionState::CopyBothInProgress(
-                            copy::CopyBothState::new(output, false).with_header(header),
-                        ));
+                        let state = copy::send_copy_both_response(client, result, false).await?;
+                        client.set_state(PgWireConnectionState::CopyBothInProgress(state));
                         return Ok(());
                     }
                 }
@@ -388,11 +385,8 @@ pub trait ExtendedQueryHandler: Send + Sync {
                     false
                 }
                 Response::CopyBoth(result) => {
-                    let header = result.header;
-                    let output = copy::send_copy_both_response(client, result).await?;
-                    client.set_state(PgWireConnectionState::CopyBothInProgress(
-                        copy::CopyBothState::new(output, true).with_header(header),
-                    ));
+                    let state = copy::send_copy_both_response(client, result, true).await?;
+                    client.set_state(PgWireConnectionState::CopyBothInProgress(state));
                     return Ok(());
                 }
             }
