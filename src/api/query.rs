@@ -103,6 +103,8 @@ pub trait SimpleQueryHandler: Send + Sync {
             return Err(PgWireError::NotReadyForQuery);
         }
         client.set_state(super::PgWireConnectionState::QueryInProgress);
+        // like PostgreSQL, a simple query destroys the unnamed portal
+        client.portal_store().rm_portal(DEFAULT_NAME);
         let query_string = query.query;
 
         if is_empty_query(&query_string) {
@@ -333,6 +335,7 @@ pub trait ExtendedQueryHandler: Send + Sync {
             portal.state().lock().await.deref(),
             PortalExecutionState::Initial
         ) {
+            portal.mark_dispatched();
             let resp = cancellable(
                 &mut cancel_rx,
                 self.do_query(client, portal.as_ref(), max_rows),
@@ -496,7 +499,13 @@ pub trait ExtendedQueryHandler: Send + Sync {
     /// Called when client sends `sync` command.
     ///
     /// The default implementation flushes client buffer and sends
-    /// `READY_FOR_QUERY` response to client
+    /// `READY_FOR_QUERY` response to client.
+    ///
+    /// Outside a transaction block, `Sync` removes the unnamed portal. Inside
+    /// one, the portal is kept if it has not been executed yet or if it
+    /// returns rows, so that a later `Execute` can start or resume it. A
+    /// portal that already ran a command without rows is removed, so the
+    /// command can't run twice.
     async fn on_sync<C>(&self, client: &mut C, _message: PgSync) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -504,7 +513,17 @@ pub trait ExtendedQueryHandler: Send + Sync {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        client.portal_store().rm_portal(DEFAULT_NAME);
+        // Sync does not end a transaction block, and portals live until the
+        // end of their transaction.
+        let keep_unnamed_portal = client.transaction_status() == TransactionStatus::Transaction
+            && match client.portal_store().get_portal(DEFAULT_NAME) {
+                Some(Entry::Value(portal)) => portal.is_safe_to_execute().await,
+                Some(Entry::Empty) => true,
+                None => false,
+            };
+        if !keep_unnamed_portal {
+            client.portal_store().rm_portal(DEFAULT_NAME);
+        }
 
         client
             .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
@@ -899,7 +918,7 @@ mod extended_empty_query_tests {
     use super::*;
     use crate::api::results::Tag;
     use crate::api::{DefaultClient, PgWireConnectionState};
-    use crate::messages::response::TransactionStatus;
+    use crate::messages::data::DataRow;
 
     /// A client test-double recording backend messages instead of encoding
     /// them.
@@ -1120,7 +1139,7 @@ mod extended_empty_query_tests {
         async fn do_query<C>(
             &self,
             _client: &mut C,
-            _portal: &Portal<Self::Statement>,
+            portal: &Portal<Self::Statement>,
             _max_rows: usize,
         ) -> PgWireResult<Response>
         where
@@ -1129,7 +1148,28 @@ mod extended_empty_query_tests {
             C::Error: Debug,
             PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
         {
+            if portal.statement.statement == "rows" {
+                let schema = Arc::new(vec![]);
+                let rows = (0..2).map(|_| Ok(DataRow::default()));
+                return Ok(Response::Query(QueryResponse::new(
+                    schema,
+                    futures::stream::iter(rows),
+                )));
+            }
             Ok(Response::Execution(Tag::new("OK")))
+        }
+    }
+
+    #[async_trait]
+    impl SimpleQueryHandler for TestHandler {
+        async fn do_query<C>(&self, _client: &mut C, _query: &str) -> PgWireResult<Vec<Response>>
+        where
+            C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+            C::PortalStore: PortalStore,
+            C::Error: Debug,
+            PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        {
+            Ok(vec![Response::Execution(Tag::new("OK"))])
         }
     }
 
@@ -1543,5 +1583,113 @@ mod extended_empty_query_tests {
             .await
             .unwrap();
         assert_eq!(client.sent()[1..], ["BindComplete", "EmptyQueryResponse"]);
+    }
+
+    /// A client in a transaction block with `query` bound to the unnamed
+    /// portal.
+    async fn bind_in_transaction(handler: &TestHandler, query: &str) -> TestClient {
+        let mut client = TestClient::new();
+        client.set_transaction_status(TransactionStatus::Transaction);
+        handler
+            .on_parse(&mut client, parse(None, query))
+            .await
+            .unwrap();
+        handler
+            .on_bind(&mut client, bind(None, None))
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn execute_unnamed(
+        handler: &TestHandler,
+        client: &mut TestClient,
+        max_rows: i32,
+    ) -> PgWireResult<()> {
+        let execute = Execute {
+            name: None,
+            max_rows,
+        };
+        handler.on_execute(client, execute).await
+    }
+
+    /// `Sync` between `Bind` and the first `Execute` keeps the unnamed portal
+    /// inside a transaction block. Once a command has run, the next `Sync`
+    /// removes it so that it can't run again.
+    #[tokio::test]
+    async fn unnamed_portal_survives_sync_until_executed_in_transaction() {
+        for query in ["update t set n = n + 1", ""] {
+            let handler = TestHandler::new();
+            let mut client = bind_in_transaction(&handler, query).await;
+
+            handler.on_sync(&mut client, PgSync).await.unwrap();
+            handler.on_sync(&mut client, PgSync).await.unwrap();
+            execute_unnamed(&handler, &mut client, 0).await.unwrap();
+
+            handler.on_sync(&mut client, PgSync).await.unwrap();
+            let second = execute_unnamed(&handler, &mut client, 0).await;
+            if query.is_empty() {
+                // an empty portal runs nothing and lasts as long as the
+                // transaction
+                second.unwrap();
+            } else {
+                assert!(matches!(second, Err(PgWireError::PortalNotFound(_))));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_unnamed_portal_resumes_after_sync_in_transaction() {
+        let handler = TestHandler::new();
+        let mut client = bind_in_transaction(&handler, "rows").await;
+
+        execute_unnamed(&handler, &mut client, 1).await.unwrap();
+        handler.on_sync(&mut client, PgSync).await.unwrap();
+        execute_unnamed(&handler, &mut client, 0).await.unwrap();
+
+        // one row before `Sync`, the other one after it
+        assert_eq!(
+            client.sent()[2..],
+            [
+                "other",
+                "other",
+                "ReadyForQuery",
+                "other",
+                "CommandComplete"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_removes_unnamed_portal_in_failed_transaction() {
+        let handler = TestHandler::new();
+        let mut client = bind_in_transaction(&handler, "update t set n = n + 1").await;
+
+        client.set_transaction_status(TransactionStatus::Error);
+        handler.on_sync(&mut client, PgSync).await.unwrap();
+
+        assert!(matches!(
+            execute_unnamed(&handler, &mut client, 0).await,
+            Err(PgWireError::PortalNotFound(_))
+        ));
+    }
+
+    /// Without this, a portal kept by `Sync` could outlive its transaction
+    /// when a simple query ends it.
+    #[tokio::test]
+    async fn simple_query_removes_unnamed_portal() {
+        let handler = TestHandler::new();
+        let mut client = bind_in_transaction(&handler, "update t set n = n + 1").await;
+
+        handler.on_sync(&mut client, PgSync).await.unwrap();
+        handler
+            .on_query(&mut client, Query::new("commit".to_owned()))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            execute_unnamed(&handler, &mut client, 0).await,
+            Err(PgWireError::PortalNotFound(_))
+        ));
     }
 }

@@ -1,5 +1,6 @@
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::stream::StreamExt;
@@ -29,6 +30,8 @@ pub struct Portal<S> {
     pub parameters: Vec<Option<Bytes>>,
     pub result_column_format: Format,
     pub state: Arc<Mutex<PortalExecutionState>>,
+    // set once the statement has been handed to `do_query`
+    dispatched: AtomicBool,
 }
 
 /// Execution state of a portal during extended query processing.
@@ -119,6 +122,7 @@ impl<S: Clone> Portal<S> {
             parameters: bind.parameters.clone(),
             result_column_format: result_format,
             state: Arc::new(Mutex::new(PortalExecutionState::Initial)),
+            dispatched: AtomicBool::new(false),
         })
     }
 
@@ -135,6 +139,7 @@ impl<S: Clone> Portal<S> {
             parameters: vec![],
             result_column_format: Format::UnifiedText,
             state: Arc::new(Mutex::new(PortalExecutionState::Initial)),
+            dispatched: AtomicBool::new(false),
         }
     }
 
@@ -181,6 +186,20 @@ impl<S: Clone> Portal<S> {
     /// Get a handle to the portal's execution state.
     pub fn state(&self) -> Arc<Mutex<PortalExecutionState>> {
         self.state.clone()
+    }
+
+    /// Record that the statement is about to be executed.
+    pub(crate) fn mark_dispatched(&self) {
+        self.dispatched.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether another `Execute` is guaranteed not to run the statement again:
+    /// it either starts the portal for the first time or reads from its rows.
+    ///
+    /// A command without rows stays in `Initial` state after it has run.
+    pub(crate) async fn is_safe_to_execute(&self) -> bool {
+        !self.dispatched.load(Ordering::Relaxed)
+            || !matches!(*self.state.lock().await, PortalExecutionState::Initial)
     }
 
     /// Transition the portal from `Initial` to `Suspended` with the given

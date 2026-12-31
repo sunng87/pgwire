@@ -5,6 +5,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `Sync` inside a transaction block no longer removes an unnamed portal that
+  has not been executed yet, or one that still returns rows, so `Execute` can
+  follow in a later batch. A simple query now removes the unnamed portal, as
+  PostgreSQL does. [#541]
+
 ## [0.45.0] - 2026-12-30
 
 ### Added
