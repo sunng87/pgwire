@@ -38,7 +38,10 @@ pub enum PortalExecutionState {
     Initial,
     // tag and data stream
     Suspended(QueryResponse),
+    /// The row stream has ended. Further fetches return zero rows.
     Finished,
+    /// A command without a row stream has run and cannot be executed again.
+    CommandComplete,
 }
 
 /// Result of fetching rows from a portal in `Suspended` state.
@@ -193,6 +196,26 @@ impl<S: Clone> Portal<S> {
         *state = PortalExecutionState::Suspended(response);
     }
 
+    /// Mark the portal as finished without a row stream.
+    ///
+    /// Called after executing a statement that returns no rows, such as a
+    /// `Response::Execution` command tag. The portal can still be described and
+    /// closed, but executing it again fails with
+    /// [`PgWireError::PortalAlreadyCompleted`], like PostgreSQL.
+    pub async fn finish(&self) {
+        *self.state.lock().await = PortalExecutionState::CommandComplete;
+    }
+
+    pub(crate) fn completed_error(&self) -> PgWireError {
+        // Use the wire name, not the store's key for the unnamed portal.
+        let name = if self.name == DEFAULT_NAME {
+            ""
+        } else {
+            &self.name
+        };
+        PgWireError::PortalAlreadyCompleted(name.to_owned())
+    }
+
     /// Fetch up to `max_rows` from a portal's suspended state.
     ///
     /// Returns a [`FetchResult`] containing the rows, the row schema, and
@@ -200,8 +223,8 @@ impl<S: Clone> Portal<S> {
     /// underlying stream is exhausted, the portal transitions to `Finished`.
     /// When `max_rows` is 0, all remaining rows are fetched.
     ///
-    /// Returns an error if the portal is in `Initial` state (call
-    /// [`start()`](Self::start) first) or if the stream yields an error.
+    /// Returns an error if the portal has not been started, completed a
+    /// non-row command, or the stream yields an error.
     ///
     /// Once fetching begins, dropping the fetch future or encountering a stream
     /// error finishes the portal. A partially consumed batch cannot be resumed.
@@ -214,6 +237,10 @@ impl<S: Clone> Portal<S> {
             PortalExecutionState::Initial => {
                 *state = PortalExecutionState::Initial;
                 Err(PgWireError::PortalNotStarted)
+            }
+            PortalExecutionState::CommandComplete => {
+                *state = PortalExecutionState::CommandComplete;
+                Err(self.completed_error())
             }
             PortalExecutionState::Finished => Ok(FetchResult {
                 response: QueryResponse::new(Arc::new(vec![]), futures::stream::empty()),
