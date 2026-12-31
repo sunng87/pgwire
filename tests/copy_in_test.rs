@@ -494,6 +494,33 @@ async fn extended_copy_in_completes_on_sync() {
 }
 
 #[tokio::test]
+async fn sync_in_transaction_preserves_but_does_not_restart_copy() {
+    let (port, _) = spawn_server().await;
+    let mut client = RawClient::connect(port).await;
+    client.expect_ready_for_query().await;
+    client.query("BEGIN").await;
+    client.expect_ready_for_query().await;
+
+    client.parse("COPY FROM STDIN").await;
+    client.bind().await;
+    client.sync().await;
+    assert_eq!(client.expect("ZE").await, (b'Z', b"T".to_vec()));
+    client.execute().await;
+    assert_eq!(client.expect("GE").await.0, b'G');
+    client.copy_done().await;
+    client.sync().await;
+    assert_eq!(client.next_message().await, (b'C', b"COPY 0\0".to_vec()));
+    assert_eq!(client.next_message().await, (b'Z', b"T".to_vec()));
+
+    client.execute().await;
+    client.sync().await;
+    let (kind, error) = client.next_message().await;
+    assert_eq!(kind, b'E');
+    assert!(error.split(|&b| b == 0).any(|field| field == b"C55000"));
+    assert_eq!(client.next_message().await, (b'Z', b"E".to_vec()));
+}
+
+#[tokio::test]
 async fn sync_during_copy_is_ignored() {
     let (port, received) = spawn_server().await;
     let mut client = RawClient::connect(port).await;

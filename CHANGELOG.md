@@ -9,20 +9,17 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `PgWireError::PortalAlreadyCompleted` with SQLSTATE `55000`, returned when
-  executing a portal that has already run to completion.
-- `Portal::finish()`, which marks a portal complete without a row stream. It
-  is the counterpart of `Portal::start()` for commands like `UPDATE`.
+- `Portal::finish()` marks a non-row command as `PortalExecutionState::CommandComplete`.
+  Exhausted row streams still use `Finished`. Downstream exhaustive matches
+  must handle the new state and `PgWireError::PortalAlreadyCompleted`.
 
 ### Fixed
 
-- The default `ExtendedQueryHandler` no longer executes a completed portal a
-  second time. After `Execute` sends `CommandComplete` for a non-row command,
-  the portal is marked finished, so another `Execute` on the same portal (or
-  one already drained to `CommandComplete`) answers `55000 portal "p" cannot
-  be run` instead of calling `do_query` again, which could apply the same
-  write twice without a new `Bind`. Like PostgreSQL, the finished portal stays
-  describable and closable until `Close` or `Sync`. [#540]
+- Repeating `Execute` on a completed non-row command now returns SQLSTATE
+  `55000` instead of applying the same write twice. The portal remains
+  available to `Describe` and `Close`. [#540]
+- `Sync` now keeps the unnamed portal inside an active transaction, so a later
+  `Execute` can start or resume it. A simple `Query` removes it. [#541]
 
 ## [0.45.0] - 2026-12-30
 
