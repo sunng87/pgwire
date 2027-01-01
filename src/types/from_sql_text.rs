@@ -66,6 +66,17 @@ fn rewrite_bc_year(value: &str) -> Result<String, Box<dyn Error + Sync + Send>> 
     }
 }
 
+// PostgreSQL writes years after 9999 without a sign, but chrono's `%Y`
+// only reads more than four digits after one, so add it before parsing.
+#[cfg(feature = "pg-type-chrono")]
+fn sign_wide_year(mut value: String) -> String {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 4 && !value.starts_with('0') && value[digits..].starts_with('-') {
+        value.insert(0, '+');
+    }
+    value
+}
+
 impl<'a> FromSqlText<'a> for bool {
     fn from_sql_text(
         _ty: &Type,
@@ -266,7 +277,7 @@ impl<'a> FromSqlText<'a> for DateTime<FixedOffset> {
     where
         Self: Sized,
     {
-        let value_str = rewrite_bc_year(to_str(value)?)?;
+        let value_str = sign_wide_year(rewrite_bc_year(to_str(value)?)?);
 
         // Handle ISO 8601 Z suffix (UTC) by replacing Z with +00:00
         let normalized_str = if value_str.ends_with('Z') {
@@ -337,7 +348,7 @@ impl<'a> FromSqlText<'a> for NaiveDate {
     where
         Self: Sized,
     {
-        let value_str = rewrite_bc_year(to_str(value)?)?;
+        let value_str = sign_wide_year(rewrite_bc_year(to_str(value)?)?);
 
         // Handle ISO 8601 Z suffix (UTC) by replacing Z with +00:00
         let normalized_str = if value_str.ends_with('Z') {
@@ -421,7 +432,7 @@ impl<'a> FromSqlText<'a> for NaiveDateTime {
     where
         Self: Sized,
     {
-        let value_str = rewrite_bc_year(to_str(value)?)?;
+        let value_str = sign_wide_year(rewrite_bc_year(to_str(value)?)?);
 
         // Handle ISO 8601 Z suffix (UTC) by replacing Z with +00:00
         let normalized_str = if value_str.ends_with('Z') {
@@ -885,6 +896,120 @@ mod tests {
                 .with_ymd_and_hms(-43, 3, 15, 12, 0, 0)
                 .unwrap()
         );
+    }
+
+    #[cfg(feature = "pg-type-chrono")]
+    #[test]
+    fn test_from_sql_text_for_five_digit_years() {
+        use crate::types::ToSqlText;
+        use bytes::BytesMut;
+
+        let noon = |year| {
+            NaiveDate::from_ymd_opt(year, 12, 31)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+        };
+
+        // what `ToSqlText` writes can be read back, in every ISO order
+        for order in ["ISO, MDY", "ISO, DMY", "ISO, YMD"] {
+            let options = FormatOptions {
+                date_style: order.into(),
+                ..Default::default()
+            };
+
+            for year in [9999, 10000, 100000, 262142] {
+                let datetime = noon(year);
+                let datetime_tz = datetime.and_utc().fixed_offset();
+
+                let mut out = BytesMut::new();
+                datetime
+                    .date()
+                    .to_sql_text(&Type::DATE, &mut out, &options)
+                    .unwrap();
+                assert_eq!(
+                    NaiveDate::from_sql_text(&Type::DATE, &out, &options).unwrap(),
+                    datetime.date()
+                );
+
+                let mut out = BytesMut::new();
+                datetime
+                    .to_sql_text(&Type::TIMESTAMP, &mut out, &options)
+                    .unwrap();
+                assert_eq!(
+                    NaiveDateTime::from_sql_text(&Type::TIMESTAMP, &out, &options).unwrap(),
+                    datetime
+                );
+
+                let mut out = BytesMut::new();
+                datetime_tz
+                    .to_sql_text(&Type::TIMESTAMPTZ, &mut out, &options)
+                    .unwrap();
+                assert_eq!(
+                    DateTime::<FixedOffset>::from_sql_text(&Type::TIMESTAMPTZ, &out, &options)
+                        .unwrap(),
+                    datetime_tz
+                );
+
+                let dates = vec![Some(datetime.date()), None];
+                let mut out = BytesMut::new();
+                dates
+                    .to_sql_text(&Type::DATE_ARRAY, &mut out, &options)
+                    .unwrap();
+                assert_eq!(
+                    Vec::<Option<NaiveDate>>::from_sql_text(&Type::DATE_ARRAY, &out, &options)
+                        .unwrap(),
+                    dates
+                );
+
+                let datetimes = vec![Some(datetime), None];
+                let mut out = BytesMut::new();
+                datetimes
+                    .to_sql_text(&Type::TIMESTAMP_ARRAY, &mut out, &options)
+                    .unwrap();
+                assert_eq!(
+                    Vec::<Option<NaiveDateTime>>::from_sql_text(
+                        &Type::TIMESTAMP_ARRAY,
+                        &out,
+                        &options
+                    )
+                    .unwrap(),
+                    datetimes
+                );
+
+                let datetimes_tz = vec![Some(datetime_tz), None];
+                let mut out = BytesMut::new();
+                datetimes_tz
+                    .to_sql_text(&Type::TIMESTAMPTZ_ARRAY, &mut out, &options)
+                    .unwrap();
+                assert_eq!(
+                    Vec::<Option<DateTime<FixedOffset>>>::from_sql_text(
+                        &Type::TIMESTAMPTZ_ARRAY,
+                        &out,
+                        &options
+                    )
+                    .unwrap(),
+                    datetimes_tz
+                );
+            }
+        }
+
+        // the `T` separator and the signed form
+        test_parse_naive_datetime!(b"10000-12-31T12:00:00", noon(10000));
+        test_parse_naive_date!(b"+10000-12-31", noon(10000).date());
+        test_parse_naive_date!(b"10000-12-31 +08", noon(10000).date());
+
+        // past the range of chrono, and compact forms, are still errors
+        for input in ["262144-01-01", "5874897-12-31", "100001231"] {
+            let options = FormatOptions::default();
+            let input = input.as_bytes();
+            assert!(NaiveDate::from_sql_text(&Type::DATE, input, &options).is_err());
+            assert!(NaiveDateTime::from_sql_text(&Type::TIMESTAMP, input, &options).is_err());
+            assert!(
+                DateTime::<FixedOffset>::from_sql_text(&Type::TIMESTAMPTZ, input, &options)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
